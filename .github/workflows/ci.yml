@@ -23,7 +23,7 @@ jobs:
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: aced4137c022f1f587624d48e81ec77e1914a9cc
-      os: '["ubuntu-24.04","windows-latest"]'
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-trusted","windows-latest"]' || '["ubuntu-24.04","windows-latest"]' }}
       # A pull request runs the Windows leg only when it can change platform behaviour: a crate with
       # platform cfg code or one that depends on it, the build setup, or a non-documentation file
       # outside the crates (actions/select-platforms). Pushes to main and the full-ci label run both
