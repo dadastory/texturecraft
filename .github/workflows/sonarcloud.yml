@@ -5,15 +5,18 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: sonarcloud-${{ github.ref }}
+  group: ${{ github.ref == 'refs/heads/main' && format('sonarcloud-main-{0}', github.sha) || format('sonarcloud-{0}', github.ref) }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   sonarcloud:
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    with:
+      shards: 8
     secrets: inherit

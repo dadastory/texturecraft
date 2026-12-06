@@ -1,5 +1,7 @@
 //! The MCP server (rmcp). Tool names are `snake_case`; each tool maps to one control-channel
-//! method (see [`crate::rpc`]), answered in process (headless) or by the running app (bridge).
+//! method (see [`crate::rpc`]), answered in process (headless), by the open window while the
+//! ArtCraft Launcher's switch lets agents use it ([`crate::live`]), or by an app started with
+//! `texturecraft --control` (bridge, deprecated).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,16 +16,38 @@ use serde_json::{Value, json};
 
 use crate::budgets::{MAX_PNG_SIDE, check_png, fit_png, json_text};
 use crate::headless::batch_reply;
+use crate::live::{Live, LiveConfig, Target};
 use crate::security::MAX_BATCH_STEPS;
 use crate::workspace::authorize_command;
 use crate::{AutomationError, BridgeClient, Headless, bad};
 
+mod export_map_params;
+#[cfg(test)]
+mod live_tests;
+
+pub use export_map_params::ExportMapParams;
+
 /// Where tools run.
 pub enum Backend {
-    /// An in-process session.
-    Headless(Arc<Mutex<Headless>>),
+    /// An in-process session, with its `agent_folders` answer.
+    Headless(Arc<Mutex<Headless>>, Value),
     /// The running desktop app, over its control channel.
     Bridge(Arc<BridgeClient>),
+    /// The open window while agents may use it, otherwise a headless session ([`crate::live`]).
+    Live(Arc<Live>),
+}
+
+/// Where one tool call runs, found once per call ([`TexturecraftMcp::on`]). A call made of several
+/// requests (a batch, a stroke's tool settings) keeps it, so a live session that finds the app gone
+/// halfway doesn't finish the call in another session.
+#[derive(Clone)]
+enum On {
+    /// An in-process session and its `agent_folders` answer.
+    Session(Arc<Mutex<Headless>>, Value),
+    /// An app started with `--control`: path tools are refused here, the app has no folders.
+    Bridge(Arc<BridgeClient>),
+    /// The open window's agent server: the window holds requests to the agent folders itself.
+    Window(Arc<BridgeClient>),
 }
 
 #[derive(Clone)]
@@ -137,6 +161,9 @@ pub struct MeshExportParams {
     /// written next to it) or usdz (textures packaged); default: from the extension, else obj.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Replace stored normals with smooth area-weighted normals on the exported copy (default false).
+    #[serde(default, rename = "recomputeNormals", skip_serializing_if = "Option::is_none")]
+    pub recompute_normals: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -152,12 +179,27 @@ pub struct ExportParams {
     /// File format override: png, jpg, tga, tif, exr, …
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    /// none | dilation | dilationDefault | infinite
+    /// Bit depth override (8, 16 or 32, depending on the format).
+    #[serde(default, rename = "bitDepth", skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u8>,
+    /// Apply ordered dithering to 8-bit outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dithering: Option<bool>,
+    /// none | dilation | dilationDefault | diffusion | infinite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<String>,
+    /// Padding width in texels for dilation and diffusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dilation: Option<u32>,
     /// Output size in pixels (power of two).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u32>,
+    /// Settings for individual maps in the selected template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maps: Option<Vec<ExportMapParams>>,
+    /// Write shader settings for the exported sets (true) or the specified texture set indexes.
+    #[serde(default, rename = "shaderParameters", skip_serializing_if = "Option::is_none")]
+    pub shader_parameters: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -208,7 +250,7 @@ pub struct RenderParams {
     /// `3d` (default) or `2d` (the UV view of the active texture set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
-    /// Pixels, 16..2048 (default: the session viewport, the space `paint_stroke` points use).
+    /// Pixels, at least 16: up to the GPU's largest texture side; the CPU path tracer takes any size that fits in memory (default: the session viewport, the space `paint_stroke` points use).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,7 +261,7 @@ pub struct RenderParams {
     /// Camera pitch in degrees (-89..89) for this render only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch: Option<f32>,
-    /// Path trace the 3D view with this many samples per pixel (1..4096) instead of the
+    /// Path trace the 3D view with this many samples per pixel (1..16384) instead of the
     /// real-time viewport: slower, physically based light transport; on the GPU when it has
     /// compute shaders, otherwise on the CPU (no GPU needed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +316,7 @@ fn image_result(r: Result<Value, AutomationError>, note: &str, refit: bool) -> R
             check_png(b64.len() / 4 * 3)?;
             return Ok(b64.to_string());
         }
+
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| AutomationError::Other(format!("bad PNG data: {e}")))?;
         Ok(base64::engine::general_purpose::STANDARD.encode(fit_png(bytes, MAX_PNG_SIDE)?))
     });
@@ -289,11 +332,18 @@ fn params<T: Serialize>(p: &T) -> Value {
 
 impl TexturecraftMcp {
     pub fn headless(h: Headless) -> Self {
-        Self::with_backend(Backend::Headless(Arc::new(Mutex::new(h))))
+        let folders = h.folders_answer();
+        Self::with_backend(Backend::Headless(Arc::new(Mutex::new(h)), folders))
     }
 
     pub fn bridge(client: BridgeClient) -> Self {
         Self::with_backend(Backend::Bridge(Arc::new(client)))
+    }
+
+    /// Plain `mcp` with the suite's `AI-MCP` flag: the open window while agents may use it,
+    /// otherwise headless ([`crate::live`]).
+    pub fn live(config: LiveConfig) -> Self {
+        Self::with_backend(Backend::Live(Arc::new(Live::new(config))))
     }
 
     pub fn with_backend(backend: Backend) -> Self {
@@ -307,22 +357,43 @@ impl TexturecraftMcp {
         Ok(())
     }
 
-    fn is_bridge(&self) -> bool {
-        matches!(*self.backend, Backend::Bridge(_))
+    /// Where the next call runs. A live session looks for the app first (or applies the closed-app
+    /// choice); its error tells the agent what to do.
+    async fn on(&self) -> Result<On, AutomationError> {
+        match &*self.backend {
+            Backend::Headless(h, folders) => Ok(On::Session(h.clone(), folders.clone())),
+            Backend::Bridge(b) => Ok(On::Bridge(b.clone())),
+            Backend::Live(live) => match live.resolve().await.map_err(AutomationError::Other)? {
+                Target::Window(b) => Ok(On::Window(b)),
+                Target::Headless(h) => Ok(On::Session(h.session.clone(), h.folders.clone())),
+            },
+        }
     }
 
     /// One control-channel method on the backend.
     async fn call(&self, method: &str, p: Value) -> Result<Value, AutomationError> {
-        match &*self.backend {
-            Backend::Headless(h) => {
+        let on = self.on().await?;
+        self.call_on(&on, method, p).await
+    }
+
+    /// One control-channel method where `on` says.
+    async fn call_on(&self, on: &On, method: &str, p: Value) -> Result<Value, AutomationError> {
+        match on {
+            On::Session(h, _) => {
                 let (h, m) = (h.clone(), method.to_string());
-                // A panicking command poisons the lock, but edits run on a document snapshot
-                // (`Session::edit`), so the session stays consistent: keep serving.
+                // A panicking command poisons the lock: keep serving. `Session::edit` rolls the
+                // document back on unwind, but work outside it (scripted strokes) and other
+                // session state, such as the selection or tool, is not rolled back.
                 tokio::task::spawn_blocking(move || h.lock().unwrap_or_else(PoisonError::into_inner).handle(&m, &p))
                     .await
                     .unwrap_or_else(|_| Err(AutomationError::Other(format!("internal error in `{method}`"))))
             }
-            Backend::Bridge(b) => match method {
+            // The window refuses host paths and opens and saves files in the agent folders itself.
+            On::Window(b) => match method {
+                "command.batch" | "render" => Err(bad(format!("`{method}` runs without a window; in the open window use command_run and viewport_screenshot"))),
+                _ => b.call(method, p).await,
+            },
+            On::Bridge(b) => match method {
                 "command.run" => {
                     let id = p.get("id").and_then(Value::as_str).unwrap_or_default();
                     authorize_command(id, p.get("params").unwrap_or(&Value::Null))?;
@@ -345,30 +416,61 @@ impl TexturecraftMcp {
         self.call("command.run", json!({"id": id, "params": p})).await
     }
 
+    async fn run_on(&self, on: &On, id: &str, p: Value) -> Result<Value, AutomationError> {
+        self.call_on(on, "command.run", json!({"id": id, "params": p})).await
+    }
+
     async fn bridge_only(&self, method: &str, p: Value) -> Result<Value, AutomationError> {
-        if self.is_bridge() {
-            self.call(method, p).await
-        } else {
-            Err(bad(format!(
-                "`{method}` needs the running app: start `texturecraft --control <port>` and run `texturecraft-cli mcp --bridge <port>` (headless renders: viewport_render)"
-            )))
+        match self.on().await? {
+            on @ (On::Bridge(_) | On::Window(_)) => self.call_on(&on, method, p).await,
+            On::Session(..) => Err(bad(self.no_window(method))),
+        }
+    }
+
+    /// Why a tool that needs the open window has none in this session.
+    fn no_window(&self, method: &str) -> String {
+        match &*self.backend {
+            Backend::Live(_) => format!(
+                "`{method}` needs the open TextureCraft window, and this MCP session works without one: the ArtCraft Launcher's AI agents \
+                 switch doesn't let agents use TextureCraft, or TextureCraft was closed and Edit › Settings › AI Agents › When TextureCraft \
+                 Is Closed is set to work without a window (or `--when-closed headless`). The session stays without a window; start a new \
+                 MCP session once TextureCraft is open (headless renders: viewport_render)"
+            ),
+            _ => format!(
+                "`{method}` needs the open TextureCraft window: turn on ArtCraft Launcher › Settings › AI agents for TextureCraft and run plain \
+                 `texturecraft-cli mcp` (without --headless; headless renders: viewport_render)"
+            ),
         }
     }
 
     async fn stroke(&self, p: StrokeParams) -> Result<Value, AutomationError> {
-        self.run("tool.paint", json!({})).await?;
+        let on = self.on().await?;
+        self.run_on(&on, "tool.paint", json!({})).await?;
         if let Some(c) = p.color {
-            self.run("tool.material", json!({"channel": "baseColor", "color": c})).await?;
+            self.run_on(&on, "tool.material", json!({"channel": "baseColor", "color": c})).await?;
         }
         for (channel, v) in [("roughness", p.roughness), ("metallic", p.metallic), ("height", p.height)] {
             if let Some(v) = v {
-                self.run("tool.material", json!({"channel": channel, "value": v})).await?;
+                self.run_on(&on, "tool.material", json!({"channel": channel, "value": v})).await?;
             }
         }
         if p.size.is_some() || p.hardness.is_some() {
-            self.run("tool.brush", json!({"size": p.size, "hardness": p.hardness})).await?;
+            self.run_on(&on, "tool.brush", json!({"size": p.size, "hardness": p.hardness})).await?;
         }
-        self.run("tool.stroke", json!({"points": p.points, "viewport": p.viewport})).await
+        self.run_on(&on, "tool.stroke", json!({"points": p.points, "viewport": p.viewport})).await
+    }
+
+    /// `agent_folders`: the folders this session opens and saves files in.
+    async fn folders(&self) -> Result<Value, AutomationError> {
+        match self.on().await? {
+            On::Window(b) => b.call(crate::agents::FOLDERS_METHOD, json!({})).await,
+            On::Session(_, folders) => Ok(folders),
+            On::Bridge(_) => Ok(json!({
+                "read_folder": null,
+                "write_folder": null,
+                "note": "This session drives an app started with --control, which opens and saves its own files: the file tools are unavailable here.",
+            })),
+        }
     }
 }
 
@@ -402,11 +504,16 @@ impl TexturecraftMcp {
         if p.steps.len() > MAX_BATCH_STEPS {
             return Ok(fail(format!("at most {MAX_BATCH_STEPS} steps per batch")));
         }
-        let reply = if self.is_bridge() {
+
+        let on = match self.on().await {
+            Ok(on) => on,
+            Err(e) => return Ok(fail(e)),
+        };
+        let reply = if !matches!(on, On::Session(..)) {
             let mut results = Vec::new();
             let mut failed = None;
             for (i, s) in p.steps.iter().enumerate() {
-                match self.call("command.run", params(s)).await {
+                match self.call_on(&on, "command.run", params(s)).await {
                     Ok(v) => results.push(v),
                     Err(e) => {
                         failed = Some((i, s.id.as_str(), e.to_string()));
@@ -416,7 +523,7 @@ impl TexturecraftMcp {
             }
             batch_reply(results, failed)
         } else {
-            match self.call("command.batch", params(&p)).await {
+            match self.call_on(&on, "command.batch", params(&p)).await {
                 Ok(v) => v,
                 Err(e) => return Ok(fail(e)),
             }
@@ -501,7 +608,8 @@ impl TexturecraftMcp {
         to_result(self.stroke(p).await)
     }
 
-    #[tool(description = "Headless: render the 3D view (or the 2D UV view) as a PNG image, up to 2048 px a side. Camera yaw/pitch \
+    #[tool(description = "Headless: render the 3D view (or the 2D UV view) as a PNG image, up to the GPU's largest texture side \
+        (path tracing on the CPU at any size that fits in memory). Camera yaw/pitch \
         apply to this render only. In bridge mode use viewport_screenshot.")]
     async fn viewport_render(&self, Parameters(p): Parameters<RenderParams>) -> Result<CallToolResult, McpError> {
         let note = format!("render {}", params(&p));
@@ -527,6 +635,14 @@ impl TexturecraftMcp {
     async fn ui_menu_invoke(&self, Parameters(p): Parameters<MenuParams>) -> Result<CallToolResult, McpError> {
         to_result(self.bridge_only("ui.menu.invoke", params(&p)).await)
     }
+
+    #[tool(description = "Where TextureCraft opens and saves files for agents. Put files TextureCraft should open in read_folder (or \
+        a folder below it) and find what it saves in write_folder; the file tools take forward-slash paths relative to them. Both are \
+        usually TextureCraft's agent folder in Documents/ArtCraft/Agents; the person may have set others in Edit > Settings > AI Agents. \
+        null means there is no such folder now. `confined` says that TextureCraft refuses paths outside them.")]
+    async fn agent_folders(&self) -> Result<CallToolResult, McpError> {
+        to_result(self.folders().await)
+    }
 }
 
 #[tool_handler(
@@ -536,7 +652,8 @@ impl TexturecraftMcp {
         `command_run`/`command_batch` run them. Start with `project_new` (built-in mesh) or `project_open`/`mesh_import` (files \
         relative to the workspace root), check your work with `session_inspect` and `viewport_render`, paint with `paint_stroke`, \
         bake with `bake` (high polys and the cage: `bake_mesh_add`), then `project_save` (.tcraft), `textures_export` and \
-        `mesh_export`. Undo: command_run edit.undo."
+        `mesh_export`. Undo: command_run edit.undo. `agent_folders` tells where to put files for TextureCraft and where it saves; \
+        with the open app the `ui_*` and `viewport_screenshot` tools show its window."
 )]
 impl ServerHandler for TexturecraftMcp {}
 
@@ -549,7 +666,7 @@ mod tests {
     async fn a_panic_does_not_wedge_the_session() {
         let s = texturecraft_engine::Session::new_project("t", texturecraft_engine::geom::primitives::cube(2.0), "builtin:cube", None, 128).unwrap();
         let mcp = TexturecraftMcp::headless(Headless::new(s, Filesystem::Denied));
-        let Backend::Headless(h) = &*mcp.backend else { panic!("headless") };
+        let Backend::Headless(h, _) = &*mcp.backend else { panic!("headless") };
         let h2 = h.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _g = h2.lock().unwrap();

@@ -1,37 +1,45 @@
 //! Symmetry: the toolbar toggle and settings popup, and what the 3D view draws for it
 
+pub(crate) mod plane_pick;
 mod ribbons;
-mod settings_popup;
+pub(crate) mod settings_popup;
 mod symmetry_display;
 mod symmetry_drag;
-mod symmetry_intersection;
 mod symmetry_manipulator;
 mod symmetry_manipulator_arrow;
-mod view_overlay;
+pub(crate) mod view_overlay;
 
+use craft::behavior::IconId;
+use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
+use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::popover::Popover;
+use craft::ui::runtime::overlay::CloseReason;
 use egui::Ui;
-use egui_phosphor::regular as ic;
 use texturecraft_engine::Tool;
 use texturecraft_engine::paint::Symmetry;
 
 pub use symmetry_display::SymmetryDisplay;
-pub(crate) use view_overlay::{manipulator_hovered, manipulator_input, overlay, scene_overlay};
+pub(crate) use symmetry_drag::SymmetryHandles;
+pub(crate) use view_overlay::scene_overlay;
 
 use crate::TextureCraftApp;
 use crate::i18n::tr;
-use crate::widgets::{icon_badge_dropdown_button, icon_button};
+
+/// The icon of the Symmetry toggle and of its settings button
+const ICON: &str = "flip_horizontal";
 
 /// Radial copies a brush gets when radial symmetry is enabled
 const DEFAULT_RADIAL_COUNT: u8 = 6;
 
-/// Whether `tool` paints symmetry copies
+/// Whether `tool` paints or fills symmetry copies
 pub(crate) fn applies_to(tool: Tool) -> bool {
-    matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Clone | Tool::Path)
+    matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Smudge | Tool::Clone | Tool::Path | Tool::PolygonFill)
 }
 
-/// Whether the 3D view shows symmetry now
+/// Whether the 3D view shows symmetry now: not while the active tool can't act on the selection
 pub(crate) fn shown(app: &TextureCraftApp) -> bool {
-    app.ui.mode == crate::state::Mode::Painting && applies_to(app.session.tool.tool) && app.session.tool.brush.symmetry.any()
+    let tool = app.session.tool.tool;
+    app.ui.mode == crate::state::Mode::Painting && applies_to(tool) && app.session.tool_usable(tool) && app.session.tool.brush.symmetry.any()
 }
 
 /// The world axes any active mirror plane or radial axis can move along, even while symmetry is disabled
@@ -42,16 +50,17 @@ pub(crate) fn movable_axes(symmetry: &Symmetry) -> [bool; 3] {
 }
 
 /// The toolbar's Symmetry toggle: turning it on with nothing set mirrors on X
-fn toggle(symmetry: &mut Symmetry) {
+pub(crate) fn toggle_brush(app: &mut TextureCraftApp) {
+    let mut symmetry = app.session.tool.brush.symmetry;
     if symmetry.any() {
         symmetry.enabled = false;
-        return;
+    } else {
+        symmetry.enabled = true;
+        if !symmetry.x && !symmetry.y && !symmetry.z && symmetry.radial <= 1 {
+            symmetry.x = true;
+        }
     }
-
-    symmetry.enabled = true;
-    if !symmetry.x && !symmetry.y && !symmetry.z && symmetry.radial <= 1 {
-        symmetry.x = true;
-    }
+    apply(app, symmetry);
 }
 
 /// Apply changed symmetry settings through the same command used by scripts and agents
@@ -75,41 +84,30 @@ fn apply(app: &mut TextureCraftApp, symmetry: Symmetry) {
     );
 }
 
-/// The Symmetry toggle and the settings button with its popup
+/// The Symmetry toggle and the settings button with its popover
 pub(crate) fn toolbar_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let button_size = ui.spacing().interact_size.y;
-    if icon_button(ui, ic::FLIP_HORIZONTAL, tr("Symmetry"), app.session.tool.brush.symmetry.any(), button_size).clicked() {
-        let mut symmetry = app.session.tool.brush.symmetry;
-        toggle(&mut symmetry);
-        apply(app, symmetry);
+    let on = app.session.tool.brush.symmetry.any();
+    let toggled = ToggleButton::new(tr("Symmetry"), Bind::given(on)).icon(IconId::new(ICON)).icon_only().show(ui);
+    if toggled.edit.value().is_some() {
+        toggle_brush(app);
     }
 
-    // No tooltip on the settings button; the label still names it for screen readers
-    let popup_id = ui.make_persistent_id("symmetry_settings");
-    let mut open = ui.data(|data| data.get_temp::<bool>(popup_id)).unwrap_or(false);
-    let response = icon_badge_dropdown_button(ui, ic::FLIP_HORIZONTAL, ic::GEAR, tr("Symmetry settings"), open, button_size);
-    if response.clicked() {
-        open = !open;
+    // No tooltip on the settings button; its label names it for screen readers
+    let settings = IconButton::new(IconId::new(ICON)).label(tr("Symmetry settings")).popup(PopupKind::Dialog).popup_mark(PopupMark::Menu).show(ui);
+    if settings.clicks != 0 {
+        app.symmetry_settings_open = !app.symmetry_settings_open;
     }
 
-    // egui's single popup slot is needed by the color picker inside this popup
-    let shown = egui::Popup::from_response(&response)
-        .id(popup_id)
-        .open_bool(&mut open)
-        .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-        .show(|ui| settings_popup::show(app, ui));
-
-    // A click outside the popup and the dropdowns it opens (foreground layers too) closes it
-    if let Some(shown) = shown
-        && !response.clicked()
-        && ui.input(|input| input.pointer.any_click())
-        && let Some(at) = ui.input(|input| input.pointer.interact_pos())
-        && ui.ctx().layer_id_at(at).is_none_or(|layer| layer != shown.response.layer_id && layer.order != egui::Order::Foreground)
-    {
-        open = false;
+    // The popover closes itself (Escape, a press outside it and its child popups); the body edits the app. Escape while
+    // Pick point waits ends the pick and keeps the popover, as the colour bar does with its eyedropper; the next closes it
+    let mut open = app.symmetry_settings_open;
+    let picking = app.picking_symmetry_plane;
+    let shown = Popover::new(tr("Symmetry settings"), Bind::bound(&mut open)).opened_by(&settings.response).show(ui, |ui, _| settings_popup::show(app, ui));
+    if picking && shown.closed == Some(CloseReason::Escape) {
+        app.picking_symmetry_plane = false;
+        open = true;
     }
-
-    ui.data_mut(|data| data.insert_temp(popup_id, open));
+    app.symmetry_settings_open = open;
 }
 
 #[cfg(test)]

@@ -1,9 +1,10 @@
+use crate::tracing::CpuTracer;
 use std::sync::Arc;
 use texturecraft_geom::{BaseColor, Bvh};
 
 use texturecraft_core::{
     AmbientOcclusionSettings, BakeAntialiasing, BakeResolution, BakeSettings, BentNormalSettings, CageSettings, CommonBakeSettings, CurvatureSettings,
-    PositionSettings,
+    MeshCurvatureSettings, PositionSettings,
 };
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -14,8 +15,60 @@ use texturecraft_geom::primitives;
 
 use super::*;
 
+fn paint_non_aligned_tile_seam(tiles: Vec<u32>, small_tile: u32, point: Vec2, texel: (usize, usize)) {
+    let mut set = texturecraft_core::TextureSet::new("Bake paint", 0, 256);
+    set.uv_tiles = tiles;
+    set.tile_resolutions.insert(small_tile, 128);
+    let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+
+    map.paint_tiles(&[point], 0.1, 1.0, 1.0, 0.5, &set.block_scales()).unwrap();
+
+    let (x, y) = texel;
+    assert_eq!(map.values[y * map.width as usize + x], 0.5, "one dab should reach the seam texel once");
+}
+
+#[test]
+fn bake_paint_dab_deposits_once_across_a_column_boundary() {
+    paint_non_aligned_tile_seam(vec![1001, 1002, 1003], 1003, Vec2::new(1.0 / 3.0, 0.5), (5, 8));
+}
+
+#[test]
+fn bake_paint_dab_deposits_once_across_a_row_boundary() {
+    paint_non_aligned_tile_seam(vec![1001, 1011, 1021], 1001, Vec2::new(0.5, 1.0 / 3.0), (8, 5));
+}
+
+#[test]
+fn bake_paint_has_equal_dab_density_along_both_axes_of_a_tile() {
+    let mut set = texturecraft_core::TextureSet::new("Bake paint", 0, 256);
+    set.uv_tiles = vec![1001, 1002];
+    set.tile_resolutions.insert(1002, 128);
+    let layout = set.block_scales();
+    let map = BakePaintMap::constant(0.0).resized(64, 32).unwrap();
+    let texel_center = |x: f32, y: f32| (Vec2::new(x, y) + Vec2::splat(0.5)) / Vec2::new(64.0, 32.0);
+    let start = texel_center(8.0, 8.0);
+    let mut across = map.clone();
+    let mut down = map;
+
+    across.paint_tiles(&[start, texel_center(24.0, 8.0)], 4.0 / 64.0, 1.0, 0.5, 0.25, &layout).unwrap();
+    down.paint_tiles(&[start, texel_center(8.0, 24.0)], 4.0 / 64.0, 1.0, 0.5, 0.25, &layout).unwrap();
+
+    let horizontal = across.sample(texel_center(16.0, 8.0));
+    let vertical = down.sample(texel_center(8.0, 16.0));
+    assert!(horizontal > 0.0 && (horizontal - vertical).abs() < 1e-6, "{horizontal} across, {vertical} down");
+}
+
+#[path = "test/bent_normal_space.rs"]
+mod bent_normal_space;
+
 #[path = "test/cage_shell.rs"]
 mod cage_shell;
+
+#[path = "test/scene_counting_tracer.rs"]
+mod scene_counting_tracer;
+use scene_counting_tracer::SceneCountingTracer;
+
+#[path = "test/fitted_cage.rs"]
+mod fitted_cage;
 
 #[path = "test/high_poly_reach.rs"]
 mod high_poly_reach;
@@ -243,12 +296,67 @@ fn a_rounded_bevel_reads_the_same_at_any_map_size() {
         v.sort_by(f32::total_cmp);
         v.get(v.len() / 2).copied().unwrap_or(0.5)
     };
-    let (coarse, fine) = (peak(512), peak(1024));
-    assert!(coarse > 0.58, "bevel at 512: {coarse}");
-    assert!((coarse - fine).abs() < 0.1, "512: {coarse}, 1024: {fine}");
+    let (coarse, reference, fine) = (peak(512), peak(1024), peak(2048));
+    assert!(reference > 0.525, "bevel at 1024: {reference}");
+    // A texel-sized ring read this bevel 0.04 brighter at 512 and 0.02 darker at 2048
+    assert!((coarse - reference).abs() < 0.005 && (fine - reference).abs() < 0.005, "512: {coarse}, 1024: {reference}, 2048: {fine}");
 }
 
-fn check_box_curvature(m: &Mesh, edge: f32) {
+/// Median curvature on the sample crate's four upright body bevels, away from the top and bottom bevels
+fn crate_body_bevel(resolution: u32) -> f32 {
+    let mesh = primitives::crate_scene();
+    let mut parameters = settings(resolution, &[BakedMap::Curvature]);
+    parameters.maps.curvature.parameters.mesh.auto_tonemapping = MeshCurvatureSettings::default().auto_tonemapping;
+    let curvature = covered_values(&mesh, &run(&mesh, &parameters).unwrap(), BakedMap::Curvature);
+    let mut bevel: Vec<f32> =
+        curvature.iter().filter(|(p, _)| p.x.abs() > 1.1 && p.z.abs() > 0.7 && (0.3..1.3).contains(&p.y)).map(|(_, value)| *value).collect();
+    assert!(!bevel.is_empty());
+    bevel.sort_by(f32::total_cmp);
+    bevel.get(bevel.len() / 2).copied().unwrap_or(0.5)
+}
+
+#[test]
+fn the_sample_crate_bevels_read_the_same_at_512_1024_and_2048() {
+    let (coarse, reference, fine) = (crate_body_bevel(512), crate_body_bevel(1024), crate_body_bevel(2048));
+    // The smooth-shading ring is sized on the mesh (0.521 at 1024); a texel-sized ring read 0.531 at 512, 0.516 at 1024 and 0.508 at 2048
+    assert!((0.5196..0.5234).contains(&reference), "1024: {reference}");
+    assert!((coarse - reference).abs() < 0.002 && (fine - reference).abs() < 0.002, "512: {coarse}, 1024: {reference}, 2048: {fine}");
+}
+
+/// Median curvature of the sphere texels whose height `|y|` lies in `band`
+fn sphere_band(curvature: &[(Vec3, f32)], band: std::ops::Range<f32>) -> f32 {
+    median(curvature.iter().filter(|(p, _)| band.contains(&p.y.abs())).map(|(_, value)| *value).collect())
+}
+
+#[test]
+fn a_sphere_reads_the_same_wherever_its_uv_texels_are_larger_or_smaller() {
+    let full = primitives::sphere(1.0, 64, 32);
+    let mut half = full.clone();
+    half.uvs.iter_mut().for_each(|uv| *uv *= 0.5);
+    let mut parameters = settings(128, &[BakedMap::Curvature]);
+    // A narrow manual range, so the sphere's gentle curvature reads well above mid-grey
+    parameters.maps.curvature.parameters.mesh.value_min = -0.05;
+    parameters.maps.curvature.parameters.mesh.value_max = 0.05;
+    let bake = |m: &Mesh| covered_values(m, &run(m, &parameters).unwrap(), BakedMap::Curvature);
+    let (full, half) = (bake(&full), bake(&half));
+    let (equator, pole) = (sphere_band(&full, 0.0..0.3), sphere_band(&full, 0.8..0.95));
+    let (half_equator, half_pole) = (sphere_band(&half, 0.0..0.3), sphere_band(&half, 0.8..0.95));
+    assert!(equator > 0.55, "equator {equator}");
+    // A ring sized in texels read the poles, where the texels are a third smaller, darker, and the half-size island brighter
+    assert!((pole - equator).abs() < 0.01, "equator {equator}, near the poles {pole}");
+    assert!(
+        (half_equator - equator).abs() < 0.01 && (half_pole - pole).abs() < 0.01,
+        "full-size island {equator} and {pole}, half-size island {half_equator} and {half_pole}"
+    );
+}
+
+fn median(mut values: Vec<f32>) -> f32 {
+    values.sort_by(f32::total_cmp);
+    values.get(values.len() / 2).copied().unwrap_or(0.5)
+}
+
+/// Edges brighter than the faces, faces flat; `darkest_edge` also bounds every edge texel (hard edges)
+fn check_box_curvature(m: &Mesh, edge: f32, darkest_edge: Option<f32>) {
     let s = {
         let mut base = settings(128, &[BakedMap::Curvature]);
         base.common = CommonBakeSettings { dilation: 4, ..base.common };
@@ -259,19 +367,24 @@ fn check_box_curvature(m: &Mesh, edge: f32) {
     let edges: Vec<f32> = c.iter().filter(|(p, _)| near(*p, edge) >= 2).map(|v| v.1).collect();
     let faces: Vec<f32> = c.iter().filter(|(p, _)| near(*p, 0.5) == 1).map(|v| v.1).collect();
     assert!(!edges.is_empty() && !faces.is_empty());
-    let min_edge = edges.iter().copied().fold(1.0, f32::min);
-    assert!(min_edge > 0.55, "edge min {min_edge}");
+    let (edge_median, face_median) = (median(edges.clone()), median(faces.clone()));
+    assert!(edge_median > face_median + 0.01, "edge median {edge_median}, face median {face_median}");
+    if let Some(darkest_edge) = darkest_edge {
+        let min_edge = edges.iter().copied().fold(1.0, f32::min);
+        assert!(min_edge > darkest_edge, "edge min {min_edge}");
+    }
     assert!(faces.iter().all(|v| (0.45..=0.55).contains(v)), "face {:?}", faces.iter().copied().fold((1.0f32, 0.0f32), |(a, b), v| (a.min(v), b.max(v))));
 }
 
 #[test]
 fn rounded_box_bevels_are_convex() {
-    check_box_curvature(&primitives::rounded_box(Vec3::ONE, 0.15), 0.9);
+    // A smooth bevel reads as it does at 1024 px: a little above flat, not as bright as a hard edge
+    check_box_curvature(&primitives::rounded_box(Vec3::ONE, 0.15), 0.9, None);
 }
 
 #[test]
 fn cube_edges_are_convex() {
-    check_box_curvature(&primitives::cube(2.0), 0.97);
+    check_box_curvature(&primitives::cube(2.0), 0.97, Some(0.55));
 }
 
 #[test]
@@ -299,9 +412,9 @@ fn two_runs_are_identical_and_sized() {
 
 #[test]
 fn strips_match_a_single_pass() {
-    let m = primitives::material_ball();
-    let bvh = Bvh::new(&m);
-    let s = with_rays(
+    let mesh = primitives::material_ball();
+    let bvh = Bvh::new(&mesh);
+    let bake_settings = with_rays(
         {
             let mut base = settings(64, &[]);
             base.common = CommonBakeSettings { antialiasing: BakeAntialiasing::Subsampling2x2, ..base.common };
@@ -311,24 +424,26 @@ fn strips_match_a_single_pass() {
         4,
         0.25,
     );
-    let req = BakeRequest {
+    let request = BakeRequest {
         low_base_color: &[],
-        mesh: &m,
+        mesh: &mesh,
         bvh: &bvh,
         material: 0,
-        settings: &s,
+        settings: &bake_settings,
         high: None,
         cage: None,
         skew: None,
         cage_paint: None,
         tiles: (1, 1),
     };
-    let whole = bake(&req, &Progress::new()).unwrap();
-    let strips = bake_in_strips(&req, &Progress::new(), 128 * 2, &CpuTracer, &[]).unwrap();
-    for (map, a) in &whole.maps {
-        let b = &strips.maps[map];
-        let off = a.iter().zip(b).filter(|(a, b)| (*a - *b).abs() > 1e-3).count();
-        assert!(off * 200 < a.len(), "{map:?}: {off} of {} differ", a.len());
+
+    let whole = bake(&request, &Progress::new()).unwrap();
+    let strips = bake_in_strips(&request, &Progress::new(), 128 * 2, &CpuTracer, &[], None).unwrap();
+
+    for (map, whole_pixels) in &whole.maps {
+        let strip_pixels = &strips.maps[map];
+        let differences = whole_pixels.iter().zip(strip_pixels).filter(|(whole, strip)| (*whole - *strip).abs() > 1e-3).count();
+        assert!(differences * 200 < whole_pixels.len(), "{map:?}: {differences} of {} differ", whole_pixels.len());
     }
 }
 
@@ -390,13 +505,17 @@ fn a_curvature_bake_can_be_cancelled_midway_and_reports_progress() {
     });
 }
 
+fn validate_without_baking(request: &BakeRequest) -> Result<(), BakeError> {
+    BakePasses::new(*request).maps_in(&Progress::new(), &[], None, None).map(drop)
+}
+
 #[test]
 fn hostile_tile_dimensions_are_rejected() {
     let mesh = quad();
     let bvh = Bvh::new(&mesh);
     let settings = settings(16, &[BakedMap::Position]);
 
-    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (MAX_TEXELS as u32, 1), (0, 1), (1, 0)] {
+    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (1 << 29, 1), (0, 1), (1, 0)] {
         let request = BakeRequest {
             low_base_color: &[],
             mesh: &mesh,
@@ -410,9 +529,65 @@ fn hostile_tile_dimensions_are_rejected() {
             tiles,
         };
 
-        assert!(matches!(validate(&request), Err(BakeError::Invalid(_))), "{tiles:?}");
+        assert!(matches!(validate_without_baking(&request), Err(BakeError::Invalid(_))), "{tiles:?}");
         assert!(matches!(bake(&request, &Progress::new()), Err(BakeError::Invalid(_))), "{tiles:?}");
     }
+}
+
+#[test]
+fn supersampling_cannot_exceed_the_scanline_width() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let tile_side = 16;
+    let mut settings = settings(tile_side, &[BakedMap::Position]);
+    settings.common.antialiasing = texturecraft_core::BakeAntialiasing::Subsampling2x2;
+    let samples = settings.common.antialiasing.samples_per_axis();
+    let too_many_columns = u32::MAX / tile_side / samples + 1;
+    let fits = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (too_many_columns - 1, 1),
+    };
+    for tiles in [(too_many_columns, 1), (1, too_many_columns)] {
+        let oversized = BakeRequest { tiles, ..fits };
+
+        assert!(matches!(validate_without_baking(&oversized), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+        assert!(matches!(bake(&oversized, &Progress::new()), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+    }
+
+    if cfg!(target_pointer_width = "64") {
+        assert!(validate_without_baking(&fits).is_ok());
+    }
+}
+
+#[test]
+fn tile_grids_are_not_capped_by_a_total_texel_count() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let settings = settings(16, &[BakedMap::Position]);
+
+    // 4096 × 4096 tiles of 16 texels: 2^32 texels, above the 2^27 a bake once allowed
+    let request = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (1 << 12, 1 << 12),
+    };
+
+    assert!(validate_without_baking(&request).is_ok());
 }
 
 #[test]
@@ -570,11 +745,18 @@ fn a_high_poly_box_has_bright_edges_and_flat_faces() {
         base.common = CommonBakeSettings { dilation: 4, ..base.common };
         base
     };
-    for (m, edge) in [(primitives::cube(2.0), 0.97), (primitives::rounded_box(Vec3::ONE, 0.15), 0.9)] {
+    // A hard edge is bright; a smooth bevel reads as it does at 1024 px, a little above the flat faces
+    for (m, edge, hard) in [(primitives::cube(2.0), 0.97, true), (primitives::rounded_box(Vec3::ONE, 0.15), 0.9, false)] {
         let c = covered_values(&m, &transfer(&m, &m, None, &s).unwrap(), BakedMap::Curvature);
         let near = |p: Vec3, t: f32| p.abs().to_array().iter().filter(|c| **c > t).count();
-        let brightest = c.iter().filter(|(p, _)| near(*p, edge) >= 2).map(|v| v.1).fold(0.0, f32::max);
-        assert!(brightest > 0.55, "edge {brightest}");
+        let edges: Vec<f32> = c.iter().filter(|(p, _)| near(*p, edge) >= 2).map(|v| v.1).collect();
+        if hard {
+            let brightest = edges.iter().copied().fold(0.0, f32::max);
+            assert!(brightest > 0.55, "edge {brightest}");
+        } else {
+            let (edge_median, face_median) = (median(edges), median(c.iter().filter(|(p, _)| near(*p, 0.5) == 1).map(|v| v.1).collect()));
+            assert!(edge_median > face_median + 0.008, "edge median {edge_median}, face median {face_median}");
+        }
         assert!(c.iter().filter(|(p, _)| near(*p, 0.5) == 1).all(|v| (0.45..=0.55).contains(&v.1)), "faces");
     }
 }
@@ -588,13 +770,21 @@ fn default_curvature_brightens_box_edges_and_never_darkens_them() {
     // A box has no concave texel, whether it is baked from itself or from a beveled high poly
     let low = primitives::cube(2.0);
     let high = primitives::rounded_box(Vec3::ONE, 0.15);
-    let bakes = [("itself", run(&low, &bake_settings).unwrap()), ("a beveled high poly", transfer(&low, &high, None, &bake_settings).unwrap())];
-    for (source, bake_output) in bakes {
+    // The hard edges stay bright; the smooth bevel reads as it does at 1024 px, a little above the flat faces
+    let bakes = [("itself", run(&low, &bake_settings).unwrap(), true), ("a beveled high poly", transfer(&low, &high, None, &bake_settings).unwrap(), false)];
+    for (source, bake_output, hard) in bakes {
         let curvature = covered_values(&low, &bake_output, BakedMap::Curvature);
         let darkest = curvature.iter().map(|(_, value)| *value).fold(1.0, f32::min);
         let brightest = curvature.iter().map(|(_, value)| *value).fold(0.0, f32::max);
         assert!(darkest > 0.45, "baked from {source}, darkest {darkest}");
-        assert!(brightest > 0.6, "baked from {source}, brightest {brightest}");
+        if hard {
+            assert!(brightest > 0.6, "baked from {source}, brightest {brightest}");
+        } else {
+            let near = |p: Vec3, t: f32| p.abs().to_array().iter().filter(|c| **c > t).count();
+            let edge_median = median(curvature.iter().filter(|(p, _)| near(*p, 0.9) >= 2).map(|v| v.1).collect());
+            let face_median = median(curvature.iter().filter(|(p, _)| near(*p, 0.5) == 1).map(|v| v.1).collect());
+            assert!(edge_median > face_median + 0.008, "baked from {source}, edge median {edge_median}, face median {face_median}");
+        }
     }
 }
 
@@ -693,7 +883,7 @@ fn bent_normals_point_away_from_occluders() {
     let mean_x = |v: &[&[f32]]| mean(v.iter().map(|b| b[0] * 2.0 - 1.0));
     assert!(mean_x(&near) < -0.15, "near the wall the bent normal leans away from it: {}", mean_x(&near));
     assert!(mean_x(&near) < mean_x(&far), "{} vs {}", mean_x(&near), mean_x(&far));
-    assert!(near.iter().all(|b| b[1] > 0.6), "still points up");
+    assert!(near.iter().all(|b| b[2] > 0.6), "still points up: along the surface normal, tangent-space z");
     let ao_near = mean(ao.iter().filter(|(p, _)| p.x > 0.6).map(|v| v.1));
     assert!(ao_near < mean(ao.iter().filter(|(p, _)| p.x < -0.6).map(|v| v.1)));
 }
@@ -979,24 +1169,6 @@ fn occlusion_falls_off_linearly_to_the_max_distance() {
 }
 
 #[test]
-fn secondary_ray_defaults_preserve_per_map_distances() {
-    let parameters = BakeSettings::default();
-    let expected_rays = RaySettings {
-        rays: 64,
-        min_distance: 0.00001,
-        max_distance: 1.0,
-        relative_to_bounding_box: true,
-        spread: 180.0,
-        distribution: RayDistribution::Cosine,
-    };
-
-    assert_eq!(parameters.maps.ao.parameters.rays, expected_rays);
-    assert_eq!(parameters.maps.ao.parameters.attenuation, texturecraft_core::AmbientOcclusionAttenuation::Linear);
-    assert_eq!(parameters.maps.bent_normal.parameters.rays, expected_rays);
-    assert_eq!(parameters.maps.thickness.parameters.rays, RaySettings { max_distance: 0.1, ..expected_rays });
-}
-
-#[test]
 fn bent_normals_and_thickness_have_their_own_rays() {
     let m = floor_and_wall(false);
     let s = with_rays(settings(32, &[BakedMap::BentNormal, BakedMap::AmbientOcclusion]), 64, 2.0);
@@ -1195,4 +1367,63 @@ fn skew_correction_preserves_uniform_mesh_normals_and_rejects_invalid_values() {
         tiles: (1, 1),
     };
     assert!(matches!(bake(&req, &Progress::new()), Err(BakeError::Invalid(_))));
+}
+
+#[test]
+fn streamed_ray_maps_share_geometry_and_still_match_the_whole_bake() {
+    let mesh = floor_and_wall(false);
+    let bvh = Bvh::new(&mesh);
+    let settings = with_rays(settings(16, &[BakedMap::Position, BakedMap::AmbientOcclusion, BakedMap::Thickness]), 8, 1.0);
+    let request = BakeRequest {
+        mesh: &mesh,
+        bvh: &bvh,
+        settings: &settings,
+        material: 0,
+        tiles: (1, 1),
+        low_base_color: &[],
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+    };
+    let progress = Progress::new();
+    let reference = bake(&request, &progress).unwrap();
+    let tracer = SceneCountingTracer::default();
+    let mut passes = BakePasses::new(request);
+
+    for (map, output) in passes.maps_in(&progress, &[], None, Some(&tracer)).unwrap() {
+        assert_eq!(output.unwrap().maps[&map], reference.maps[&map]);
+    }
+
+    assert_eq!(tracer.scenes(), 1);
+}
+
+#[test]
+fn streamed_baking_checks_the_selected_map_and_each_new_tile_exclusion() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let mut settings = settings(16, &[BakedMap::Normal, BakedMap::Thickness]);
+    settings.maps.thickness.parameters.rays.rays = 0;
+    let request = BakeRequest {
+        mesh: &mesh,
+        bvh: &bvh,
+        settings: &settings,
+        material: 0,
+        tiles: (1, 1),
+        low_base_color: &[],
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+    };
+    let progress = Progress::new();
+    let mut passes = BakePasses::new(request);
+
+    let mut maps = passes.maps_in(&progress, &[], None, None).unwrap();
+    assert!(matches!(maps.next(), Some((BakedMap::Normal, Ok(_)))));
+    assert!(matches!(maps.next(), Some((BakedMap::Thickness, Err(BakeError::Invalid(_))))));
+    drop(maps);
+
+    assert!(matches!(passes.bake_map(BakedMap::Normal, &progress, &[(1, 0)], None), Err(BakeError::Invalid(_))));
+    assert!(passes.bake_map(BakedMap::Normal, &progress, &[], None).is_ok());
 }

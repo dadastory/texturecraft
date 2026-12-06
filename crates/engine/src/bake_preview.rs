@@ -1,9 +1,9 @@
 //! Live bake preview: while the app bakes, the 3D view shows each mesh map on the model as soon
 //! as it is finished ([`crate::BakeTask::run_streaming`]). The streamed maps live here, not in
 //! the document: nothing enters the undo history until a texture set's bake is applied
-//! ([`Session::apply_streamed_bake`]). Cancellation leaves the current set unchanged; sets already
-//! applied keep their results and undo steps. The preview shows one map at a time, raw on the
-//! model; maps and texture sets not baked yet show their neutral value.
+//! ([`Session::apply_streamed_bake`]). The UI can apply eligible finished maps on cancellation.
+//! Already applied sets keep their results and undo steps. The preview shows one raw map at a time.
+//! Maps and texture sets that are still pending show their neutral value.
 
 mod preview_set;
 mod preview_show;
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Bake preview",
         [],
         None,
-        "{show?: \"follow\" (the newest finished map) | \"material\" | \"map:<id>\" (pin a map)} → {active, show, shown, newest, stage, sets}. While the app bakes, the 3D view shows the maps as they finish; `show` picks what it shows. With no bake running {active: false} (setting `show` is then an error)",
+        "{show?: \"follow\" (the newest finished map) | \"material\" | \"map:<id>\" (pin a map)} → {active, show, shown, newest, stage, sets}. While the app bakes, the 3D view shows the maps as they finish; `show` picks what it shows. In Bake mode the app's map preview also shows here while Mesh Map Settings is in front. With neither {active: false} (setting `show` is then an error)",
         always,
         preview
     )]
@@ -49,6 +49,8 @@ pub struct BakePreview {
     pub current: Option<usize>,
     /// The last map that finished.
     pub newest: Option<BakedMap>,
+    /// Live preview is off: the maps still stream in, but the view mode stays the person's
+    pub keeps_view: bool,
 }
 
 impl BakePreview {
@@ -82,29 +84,38 @@ impl Session {
     /// [`crate::BakeTask::maps`]. Invalid indices return the project's texture-set error before
     /// changing the preview or view mode. This reads settings without preparing bake geometry.
     pub fn bake_preview_begin_for(&mut self, sets: &[usize]) -> Result<()> {
-        let orders = sets
-            .iter()
-            .map(|&texture_set| {
-                let set = self.doc.project.texture_set(texture_set)?;
-                Ok((texture_set, set.bake.maps.enabled().collect()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
+        let orders = self.bake_preview_orders(sets, None)?;
         self.bake_preview_begin(orders);
         Ok(())
     }
 
-    /// Start showing a bake of `sets` (each with the maps it makes, in order): the 3D view
-    /// follows the newest map and every set shows neutral values until its maps arrive. The
-    /// view mode in use comes back with [`Session::bake_preview_end`]. An active stroke is
-    /// discarded so a later pointer release cannot commit paint during the preview.
+    /// Validate the entire selection before a bake takes the view or starts its first worker.
+    pub fn bake_preview_orders(&self, sets: &[usize], only: Option<BakedMap>) -> Result<Vec<(usize, Vec<BakedMap>)>> {
+        sets.iter()
+            .map(|&texture_set| {
+                let set = self.doc.project.texture_set(texture_set)?;
+                let maps = match only {
+                    Some(map) => vec![map],
+                    None => set.bake.maps.enabled().collect(),
+                };
+                Ok((texture_set, maps))
+            })
+            .collect()
+    }
+
+    /// Show a bake of `sets` (each with its maps in order) taking the view: neutral values until maps arrive, an active stroke dropped, the view following the newest map until [`Session::bake_preview_end`]
     pub fn bake_preview_begin(&mut self, sets: Vec<(usize, Vec<BakedMap>)>) {
+        self.bake_preview_begin_with(sets, false);
+    }
+
+    /// [`Session::bake_preview_begin`]; `keeps_view` (live preview off) leaves the view mode alone, painting still pauses
+    pub fn bake_preview_begin_with(&mut self, sets: Vec<(usize, Vec<BakedMap>)>, keeps_view: bool) {
         self.cancel_stroke();
 
         let restore = self.bake_preview.as_ref().map_or(self.view, |preview| preview.restore);
         let sets = sets.into_iter().map(|(texture_set, order)| (texture_set, PreviewSet { baked: BakedMaps::default(), order })).collect();
 
-        self.bake_preview = Some(BakePreview { restore, show: PreviewShow::Follow, sets, current: None, newest: None });
+        self.bake_preview = Some(BakePreview { restore, show: PreviewShow::Follow, sets, current: None, newest: None, keeps_view });
         self.bake_preview_refresh();
     }
 
@@ -135,9 +146,12 @@ impl Session {
         true
     }
 
-    /// Choose what the view shows (Follow, a pinned map or the material).
+    /// Choose what the view shows (Follow, a pinned map or the material)
     pub fn bake_preview_show(&mut self, show: PreviewShow) -> Result<()> {
         let Some(preview) = &mut self.bake_preview else { return Err(bad("bake.preview", "no bake is running")) };
+        if preview.keeps_view {
+            return Err(bad("bake.preview", "live preview is off: the bake leaves the view alone"));
+        }
 
         preview.show = show;
         self.bake_preview_refresh();
@@ -163,11 +177,15 @@ impl Session {
         }
     }
 
-    /// Drop the displayed maps and restore the previous view mode. This does not stop a
-    /// worker or undo any applied results; the UI also uses it when leaving Bake mode.
+    /// Drop the displayed maps and, unless the bake kept the view, restore the previous view mode; a worker and applied results stay
     pub fn bake_preview_end(&mut self) {
         if let Some(preview) = self.bake_preview.take() {
-            self.view = preview.restore;
+            if !preview.keeps_view {
+                self.view = preview.restore;
+            }
+
+            // The image behind a deferred "Other..." view may have been removed during the bake
+            self.drop_missing_image_view();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -176,8 +194,12 @@ impl Session {
         self.bake_preview.is_some()
     }
 
-    /// The streamed maps of set `texture_set` while a preview shows (empty for a set not baked
-    /// yet: neutral values), None when the document's baked maps are what shows.
+    /// Whether the 3D view shows the preview's maps (false when no preview runs or live preview is off)
+    pub fn bake_preview_takes_view(&self) -> bool {
+        self.bake_preview.as_ref().is_some_and(|preview| !preview.keeps_view)
+    }
+
+    /// The streamed maps of set `texture_set` while a preview shows (empty, so neutral, before its first map), None when the document's maps show
     pub fn bake_preview_baked(&self, texture_set: usize) -> Option<&BakedMaps> {
         self.bake_preview.as_ref()?.sets.get(&texture_set).map(|set| &set.baked)
     }
@@ -190,15 +212,17 @@ impl Session {
     fn bake_preview_refresh(&mut self) {
         let Some(preview) = &self.bake_preview else { return };
 
-        self.view = match preview.shown() {
-            Some(map) => ViewMode::MeshMap(map),
-            None => ViewMode::Material,
-        };
+        if !preview.keeps_view {
+            self.view = match preview.shown() {
+                Some(map) => ViewMode::MeshMap(map),
+                None => ViewMode::Material,
+            };
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 }
 
-/// The preview as JSON, for `bake.preview`, `session.inspect` and `ui.inspect`.
+/// The preview as JSON, for `bake.preview`, `session.inspect` and `ui.inspect`
 pub fn preview_json(session: &Session) -> Value {
     let Some(preview) = &session.bake_preview else { return json!({ "active": false }) };
 
@@ -221,6 +245,7 @@ pub fn preview_json(session: &Session) -> Value {
         "shown": preview.shown().map(|map| map.id()),
         "newest": preview.newest.map(|map| map.id()),
         "restore": preview.restore.label(),
+        "keepsView": preview.keeps_view,
         "stage": stage,
         "sets": sets,
     })

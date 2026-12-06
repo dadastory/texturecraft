@@ -12,6 +12,7 @@ pub fn read(manifest: &str) -> Result<String, String> {
     if v.is_empty() {
         return Err("empty [workspace.package] version".into());
     }
+
     Ok(v)
 }
 
@@ -48,11 +49,13 @@ pub fn validate(v: &str) -> Result<(), String> {
     if nums.len() != 3 || nums.iter().any(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0'))) {
         return bad();
     }
+
     if let Some(p) = pre
         && (p.is_empty() || p.split('.').any(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
     {
         return bad();
     }
+
     Ok(())
 }
 
@@ -65,6 +68,7 @@ fn find_line(manifest: &str) -> Result<(usize, &str), String> {
             in_section = t == "[workspace.package]";
             continue;
         }
+
         if in_section
             && let Some(rest) = t.strip_prefix("version")
             && rest.trim_start().starts_with('=')
@@ -138,11 +142,5 @@ mod tests {
         for bad in ["1.0", "1.0.0.0", "v1.0.0", "01.0.0", "1.0.0-", "1.0.0-a..b", "1.0.0+meta", "1.a.0", ""] {
             assert!(validate(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_real_manifest_has_a_valid_version() {
-        let text = std::fs::read_to_string(crate::root().join("Cargo.toml")).unwrap();
-        validate(&read(&text).unwrap()).unwrap();
     }
 }

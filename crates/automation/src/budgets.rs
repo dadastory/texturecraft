@@ -8,10 +8,9 @@ use crate::{AutomationError, bad};
 pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
 /// Largest PNG returned to a client (before base64).
 pub const MAX_PNG_BYTES: usize = 5 << 20;
-/// Largest render or screenshot edge returned to a client; larger screenshots are downscaled.
+/// Edge app screenshots are downscaled to before they go to a client, keeping the reply within [`MAX_PNG_BYTES`].
+/// Renders are not bound by it: only their render path's own limit applies.
 pub const MAX_PNG_SIDE: u32 = 2048;
-/// Largest render edge for local CLI renders.
-pub const MAX_LOCAL_RENDER_SIDE: u32 = 4096;
 /// Largest reply line read from the app (full-window screenshots are big).
 pub const MAX_BRIDGE_REPLY_BYTES: usize = 64 << 20;
 
@@ -21,6 +20,7 @@ pub fn json_text(v: &impl Serialize) -> Result<String, AutomationError> {
     if s.len() > MAX_RESPONSE_BYTES {
         return Err(bad(format!("reply is {} bytes, over the {MAX_RESPONSE_BYTES}-byte limit; the operation may have completed", s.len())));
     }
+
     Ok(s)
 }
 
@@ -28,6 +28,7 @@ pub fn check_png(bytes: usize) -> Result<(), AutomationError> {
     if bytes > MAX_PNG_BYTES {
         return Err(bad(format!("PNG is {bytes} bytes, over the {MAX_PNG_BYTES}-byte limit; render smaller")));
     }
+
     Ok(())
 }
 

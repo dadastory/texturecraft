@@ -5,6 +5,8 @@ use glam::{Vec3, Vec3A};
 
 use crate::Mesh;
 
+mod stored_bvh;
+
 #[derive(Clone, Copy, Debug)]
 struct Node {
     lo: Vec3A,
@@ -34,6 +36,11 @@ pub struct Bvh {
 }
 
 const LEAF: usize = 4;
+/// Barycentric slack for hits on shared edges, also used by the GPU traversal.
+const TRIANGLE_EDGE_SLACK: f32 = 1e-5;
+
+// Both intersection precisions reject the same near-parallel rays
+const MIN_INTERSECTION_DETERMINANT: f64 = 1e-12;
 
 /// Traversal stack of (node, entry distance): inline for typical depths (no allocation per
 /// ray), spilling to the heap for degenerate trees.
@@ -81,13 +88,30 @@ fn area(lo: Vec3, hi: Vec3) -> f32 {
 
 impl Bvh {
     pub fn new(mesh: &Mesh) -> Bvh {
+        Self::build(mesh, None)
+    }
+
+    /// Build a BVH for only the selected triangles, retaining their original mesh indices.
+    pub fn new_filtered(mesh: &Mesh, include: impl Fn(usize) -> bool) -> Bvh {
+        Self::build(mesh, Some(&include))
+    }
+
+    fn build(mesh: &Mesh, include: Option<&dyn Fn(usize) -> bool>) -> Bvh {
         let triangle_count = mesh.triangle_count();
-        let mut tris = Vec::with_capacity(triangle_count);
+        let mut tris = Vec::with_capacity(if include.is_some() { 0 } else { triangle_count });
+        let mut original_indices = Vec::new();
 
         for triangle in 0..triangle_count {
+            if include.is_some_and(|include| !include(triangle)) {
+                continue;
+            }
+
             let Some([a, b, c]) = mesh.tri(triangle) else { continue };
             let position = |i: usize| mesh.positions.get(i).copied().unwrap_or(Vec3::ZERO);
             tris.push([position(a), position(b), position(c)]);
+            if include.is_some() {
+                original_indices.push(triangle as u32);
+            }
         }
 
         let mut order: Vec<u32> = (0..tris.len() as u32).collect();
@@ -223,6 +247,11 @@ impl Bvh {
         }
 
         let tris = order.iter().map(|t| tris[*t as usize]).collect();
+        if include.is_some() {
+            for triangle in &mut order {
+                *triangle = original_indices[*triangle as usize];
+            }
+        }
         Bvh { nodes, tris, order }
     }
 
@@ -235,6 +264,30 @@ impl Bvh {
     /// `first` and `first + 1`.
     pub fn nodes(&self) -> impl ExactSizeIterator<Item = (Vec3, Vec3, u32, u32)> + '_ {
         self.nodes.iter().map(|n| (n.lo.into(), n.hi.into(), n.first, n.count))
+    }
+
+    /// Depth of the deepest leaf, counting the root as one. A malformed tree has no depth.
+    pub fn depth(&self) -> Option<usize> {
+        let mut stack = vec![(0usize, 1usize)];
+        let mut deepest = 0;
+        let mut visited = 0;
+
+        while let Some((index, depth)) = stack.pop() {
+            visited += 1;
+            if visited > self.nodes.len() {
+                return None;
+            }
+
+            let node = self.nodes.get(index)?;
+            deepest = deepest.max(depth);
+            if node.count == 0 {
+                let left = node.first as usize;
+                stack.push((left, depth + 1));
+                stack.push((left.checked_add(1)?, depth + 1));
+            }
+        }
+
+        Some(deepest)
     }
 
     /// Triangle vertices in BVH order, and the original triangle index of each.
@@ -254,30 +307,54 @@ impl Bvh {
     }
 
     /// Möller–Trumbore, double sided.
-    fn hit_tri(t: &[Vec3; 3], o: Vec3, d: Vec3) -> Option<(f32, f32, f32)> {
+    fn hit_tri(t: &[Vec3; 3], o: Vec3, d: Vec3, numerator_roundoff: f32) -> Option<(f32, f32, f32)> {
         let e1 = t[1] - t[0];
         let e2 = t[2] - t[0];
         let p = d.cross(e2);
         let det = e1.dot(p);
-        if det.abs() < 1e-12 {
+        if det.abs() < MIN_INTERSECTION_DETERMINANT as f32 {
             return None;
         }
+
         let inv = 1.0 / det;
         let s = o - t[0];
-        // A little slack on the edges: rays through a shared edge must not slip between its
-        // two triangles to a surface behind.
-        const EDGE: f32 = 1e-5;
         let u = s.dot(p) * inv;
-        if !(-EDGE..=1.0 + EDGE).contains(&u) {
-            return None;
+        if !(-TRIANGLE_EDGE_SLACK..=1.0 + TRIANGLE_EDGE_SLACK).contains(&u) {
+            return Self::recheck_edge(t, o, d, numerator_roundoff * inv.abs(), (-u).max(u - 1.0));
         }
+
         let q = s.cross(e1);
         let v = d.dot(q) * inv;
-        if v < -EDGE || u + v > 1.0 + EDGE {
-            return None;
+        if v < -TRIANGLE_EDGE_SLACK || u + v > 1.0 + TRIANGLE_EDGE_SLACK {
+            return Self::recheck_edge(t, o, d, numerator_roundoff * inv.abs(), (-v).max(u + v - 1.0));
         }
+
         let tt = e2.dot(q) * inv;
         (tt > 0.0).then_some((tt, u, v))
+    }
+
+    /// Cancellation in the scalar triple products can make both triangles reject the same
+    /// ray near a shared edge. Re-evaluate ambiguous misses with the original vertex coordinates.
+    fn recheck_edge(triangle: &[Vec3; 3], origin: Vec3, direction: Vec3, roundoff: f32, outside: f32) -> Option<(f32, f32, f32)> {
+        if outside > TRIANGLE_EDGE_SLACK + roundoff {
+            return None;
+        }
+
+        let [a, b, c] = triangle.map(|point| point.as_dvec3());
+        let (edge1, edge2) = (b - a, c - a);
+        let offset = origin.as_dvec3() - a;
+        let direction = direction.as_dvec3();
+        let p = direction.cross(edge2);
+        let det = edge1.dot(p);
+        if det.abs() < MIN_INTERSECTION_DETERMINANT {
+            return None;
+        }
+
+        let inv = det.recip();
+        let q = offset.cross(edge1);
+        let (u, v, distance) = (offset.dot(p) * inv, direction.dot(q) * inv, edge2.dot(q) * inv);
+        let slack = f64::from(TRIANGLE_EDGE_SLACK);
+        (u >= -slack && u <= 1.0 + slack && v >= -slack && u + v <= 1.0 + slack && distance > 0.0).then_some((distance as f32, u as f32, v as f32))
     }
 
     fn traverse(&self, o: Vec3, d: Vec3, mut tmax: f32, any: bool, filter: &dyn Fn(u32) -> bool) -> Option<Hit> {
@@ -286,14 +363,24 @@ impl Bvh {
         let mut best = None;
         let mut stack = Stack::default();
         stack.push((0, Self::slab(root.lo, root.hi, oa, inv, tmax)?));
-        // Entries carry their entry distance: nodes behind a closer hit are skipped unopened.
+
+        // The root bounds every origin-to-vertex offset used in the scalar triple products
+        let offset_size = (oa - root.lo).abs().max((oa - root.hi).abs()).max(root.hi - root.lo).max_element();
+
+        // Allow accumulated rounding across the six signed products of a barycentric numerator
+        const NUMERATOR_ROUNDOFF: f32 = 32.0 * f32::EPSILON;
+        let ray_roundoff = NUMERATOR_ROUNDOFF * offset_size * d.abs().max_element();
+
+        // Skip nodes that a closer hit has already ruled out
         while let Some((ni, tn)) = stack.pop() {
             let Some(n) = self.nodes.get(ni as usize).filter(|_| tn <= tmax) else { continue };
             if n.count > 0 {
+                // A leaf's extent bounds both triangle edges
+                let numerator_roundoff = ray_roundoff * (n.hi - n.lo).max_element();
                 let (f, c) = (n.first as usize, n.count as usize);
                 for i in f..(f + c).min(self.tris.len()) {
                     let (Some(tri), Some(&orig)) = (self.tris.get(i), self.order.get(i)) else { continue };
-                    if let Some((t, u, v)) = Self::hit_tri(tri, o, d)
+                    if let Some((t, u, v)) = Self::hit_tri(tri, o, d, numerator_roundoff)
                         && t < tmax
                         && filter(orig)
                     {
@@ -359,6 +446,7 @@ impl Bvh {
                     if !filter(orig) {
                         continue;
                     }
+
                     let (q, u, v) = closest_on_triangle(p, tri);
                     let dd = (q - p).length_squared();
                     if dd < best_d2 {
@@ -380,26 +468,37 @@ impl Bvh {
 
     /// Call `f` with every triangle (original index) whose bounds overlap the box.
     pub fn query_box(&self, lo: Vec3, hi: Vec3, mut f: impl FnMut(u32)) {
+        self.query_box_until(lo, hi, |id| {
+            f(id);
+            true
+        });
+    }
+
+    /// Search triangles overlapping the box. Returns false if the callback stops the search.
+    pub fn query_box_until(&self, lo: Vec3, hi: Vec3, mut visit_triangle: impl FnMut(u32) -> bool) -> bool {
         let mut stack = vec![0u32];
-        while let Some(i) = stack.pop() {
-            let Some(n) = self.nodes.get(i as usize) else { continue };
-            if self.tris.is_empty() || n.hi.cmplt(lo.into()).any() || n.lo.cmpgt(hi.into()).any() {
+        while let Some(index) = stack.pop() {
+            let Some(node) = self.nodes.get(index as usize) else { continue };
+            if self.tris.is_empty() || node.hi.cmplt(lo.into()).any() || node.lo.cmpgt(hi.into()).any() {
                 continue;
             }
-            if n.count > 0 {
-                for k in n.first as usize..(n.first + n.count) as usize {
-                    let (Some(t), Some(o)) = (self.tris.get(k), self.order.get(k)) else { continue };
-                    let tlo = t[0].min(t[1]).min(t[2]);
-                    let thi = t[0].max(t[1]).max(t[2]);
-                    if !(thi.cmplt(lo).any() || tlo.cmpgt(hi).any()) {
-                        f(*o);
+
+            if node.count > 0 {
+                for leaf_index in node.first as usize..(node.first + node.count) as usize {
+                    let (Some(triangle), Some(triangle_id)) = (self.tris.get(leaf_index), self.order.get(leaf_index)) else { continue };
+                    let triangle_low = triangle[0].min(triangle[1]).min(triangle[2]);
+                    let triangle_high = triangle[0].max(triangle[1]).max(triangle[2]);
+                    if !(triangle_high.cmplt(lo).any() || triangle_low.cmpgt(hi).any()) && !visit_triangle(*triangle_id) {
+                        return false;
                     }
                 }
             } else {
-                stack.push(n.first);
-                stack.push(n.first + 1);
+                stack.push(node.first);
+                stack.push(node.first + 1);
             }
         }
+
+        true
     }
 }
 
@@ -413,31 +512,37 @@ fn closest_on_triangle(p: Vec3, t: &[Vec3; 3]) -> (Vec3, f32, f32) {
     if d1 <= 0.0 && d2 <= 0.0 {
         return (a, 0.0, 0.0);
     }
+
     let bp = p - b;
     let (d3, d4) = (ab.dot(bp), ac.dot(bp));
     if d3 >= 0.0 && d4 <= d3 {
         return (b, 1.0, 0.0);
     }
+
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let v = d1 / (d1 - d3);
         return (a + ab * v, v, 0.0);
     }
+
     let cp = p - c;
     let (d5, d6) = (ab.dot(cp), ac.dot(cp));
     if d6 >= 0.0 && d5 <= d6 {
         return (c, 0.0, 1.0);
     }
+
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let w = d2 / (d2 - d6);
         return (a + ac * w, 0.0, w);
     }
+
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         return (b + (c - b) * w, 1.0 - w, w);
     }
+
     let denom = 1.0 / (va + vb + vc);
     let (v, w) = (vb * denom, vc * denom);
     (a + ab * v + ac * w, v, w)
@@ -447,6 +552,30 @@ fn closest_on_triangle(p: Vec3, t: &[Vec3; 3]) -> (Vec3, f32, f32) {
 mod tests {
     use super::*;
     use crate::primitives;
+
+    #[test]
+    fn a_thickness_ray_exits_the_closed_ball_at_a_shared_triangle_edge() {
+        let mesh = primitives::material_ball();
+        let bvh = Bvh::new(&mesh);
+        let (lo, hi) = mesh.bounds();
+
+        // Captured from an inward-facing ray in the 2048² Material Ball bake
+        let origin = Vec3::new(-0.2806748, 2.1104724, 0.5436711);
+        let direction = Vec3::new(0.32197255, 0.31420335, -0.89309007);
+
+        assert!(bvh.closest(origin, direction, (hi - lo).length()).is_some());
+    }
+
+    #[test]
+    fn bvh_depth_counts_levels_and_rejects_cycles() {
+        let tree = |nodes| Bvh { nodes, tris: Vec::new(), order: Vec::new() };
+        let leaf = Node { lo: Vec3A::ZERO, hi: Vec3A::ONE, first: 0, count: 1 };
+        let inner = Node { first: 1, count: 0, ..leaf };
+
+        assert_eq!(tree(vec![leaf]).depth(), Some(1));
+        assert_eq!(tree(vec![inner, leaf, leaf]).depth(), Some(2));
+        assert_eq!(tree(vec![Node { first: 0, ..inner }, leaf]).depth(), None, "a node that is its own child");
+    }
 
     #[test]
     fn nearest_point_matches_brute_force() {
@@ -524,7 +653,9 @@ mod tests {
             let mut slow: Option<f32> = None;
             for t in 0..m.triangle_count() {
                 let [x, y, z] = m.tri(t).unwrap();
-                if let Some((tt, _, _)) = Bvh::hit_tri(&[m.positions[x], m.positions[y], m.positions[z]], o, d) {
+
+                // The brute-force oracle rechecks every disputed edge in double precision
+                if let Some((tt, _, _)) = Bvh::hit_tri(&[m.positions[x], m.positions[y], m.positions[z]], o, d, f32::INFINITY) {
                     slow = Some(slow.map_or(tt, |s: f32| s.min(tt)));
                 }
             }

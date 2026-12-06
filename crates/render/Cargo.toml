@@ -5,23 +5,42 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[lints]
-workspace = true
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: only
+# `src/pipeline_cache.rs` opts in with `#[allow(unsafe_code)]` (wgpu's pipeline cache constructor
+# is unsafe), and its one `unsafe` block carries a `// SAFETY:` comment.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+needless_range_loop = "allow"
+field_reassign_with_default = "allow"
+
+[features]
+# Other crates' tests: `Headless::for_tests` shares one device and its compiled pipelines per
+# process on software adapters, as the render crate's own tests do
+test-support = []
 
 [dependencies]
 texturecraft-core = { workspace = true }
 texturecraft-texel = { workspace = true }
 texturecraft-geom = { workspace = true }
 texturecraft-compose = { workspace = true }
-texturecraft-bake = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 half = { workspace = true }
 log = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+texturecraft-bake = { workspace = true }
+texturecraft-paint = { workspace = true }
+dirs = "7"
 pollster = "0.4"
+tempfile = "3"
 
 # The browser's WebGPU resolves error scopes later: their results are awaited on the page.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -29,3 +48,10 @@ wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 image = { workspace = true }
+texturecraft-formats = { workspace = true }
+# The version wgpu uses: checks the composite and neighbourhood WGSL and its GLSL output without an adapter
+naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out"] }
+
+# The noop backend stands in for an adapter without compute shaders in the headless tests.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }

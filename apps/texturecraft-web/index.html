@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <meta name="color-scheme" content="dark">
   <title>TextureCraft</title>
-  <link data-trunk rel="rust" data-bin="texturecraft-web" data-cargo-profile="wasm-release" data-wasm-opt="z" data-weak-refs />
+  <link data-trunk rel="copy-file" href="../../vendor/egui-phosphor/res/Phosphor.ttf" />
+  <link data-trunk rel="copy-file" href="../../assets/hdr/studio_small_09_512.hdr" />
+  <link rel="preload" href="Phosphor.ttf" as="fetch" crossorigin />
+  <link rel="preload" href="studio_small_09_512.hdr" as="fetch" crossorigin />
+  <link data-trunk rel="rust" data-bin="texturecraft-web" data-cargo-profile="wasm-release" data-wasm-opt="z" data-compression-algorithm="gzip" data-compression-level="best" data-weak-refs />
   <style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; background: #1c1c1c; }
     /* Touch and pen strokes paint and orbit; the browser must not scroll, zoom or select. */

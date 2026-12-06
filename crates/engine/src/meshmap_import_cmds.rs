@@ -4,21 +4,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use texturecraft_core::BakedMap;
+use texturecraft_core::{BakedMap, MeshMapSlot, ResourceSource};
 
 use crate::commands::{CommandSpec, always, bad, strp};
 use crate::meshmap_cmds::{FIRST_TILE, image_map_size, tile_number, use_images};
 use crate::meshmap_file_name::{baked_map_from_file_name, texture_set_from_file_name};
 use crate::resource_cmds::read_image_file;
+use crate::resource_update_cmds::file_source;
 use crate::{Result, Session, cmd};
 
 const CMD: &str = "textureSet.meshMap.import";
-
-/// Most files one import takes: every mesh map of dozens of sets, each split over a few UV tiles
-const MAX_FILES: usize = 512;
-
-/// Bound retained file bytes, decoded RGBA floats and resampled maps together, before allocating pixels
-const MAX_TOTAL_BYTES: u64 = 2 << 30;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -26,22 +21,25 @@ pub fn specs() -> Vec<CommandSpec> {
         "Import baked maps",
         [],
         None,
-        "{files: [{path, map?: mesh map id}]} → {assigned: [{path, ts, map}], unmatched: [path]} — each image file becomes the mesh map its name names (`Body_ao.png`, `Body_world_normal.png`; or `map`) of the texture set its name starts with (any name when there is one set), read as by textureSet.meshMap.set. A UV-tiled set takes one file per tile, named with the tile number (`Body_ao.1001.png`, `Body_ao.1002.png`). Left out and listed in `unmatched`: files matching no set or map, a second file for one slot or tile, files of a UV-tiled set without one of its tile numbers, and every file of a map missing a tile. One undo step (none when nothing matches); at most 512 files and 2 GiB of file bytes, decoded images and mesh maps; desktop only",
+        "{files: [{path, map?: mesh map id}]} → {assigned: [{path, ts, map}], unmatched: [path]} — each image file becomes the mesh map its name names (`Body_ao.png`, `Body_world_normal.png`; or `map`) of the texture set its name starts with (any name when there is one set), read as by textureSet.meshMap.set. A UV-tiled set takes one file per tile, named with the tile number (`Body_ao.1001.png`, `Body_ao.1002.png`). Left out and listed in `unmatched`: files matching no set or map, a second file for one slot or tile, files of a UV-tiled set without one of its tile numbers, and every file of a map missing a tile. One undo step (none when nothing matches); file bytes, decoded images and mesh maps together stay within the \"Max RAM for file work\" setting; desktop only",
         always,
         import
     )]
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    import_with_budget(s, p, MAX_TOTAL_BYTES)
+    // Charge retained files, decoded pixels and resampled maps to the same budget
+    #[cfg(not(target_arch = "wasm32"))]
+    let budget_bytes = texturecraft_formats::configured_ram_budget();
+    #[cfg(target_arch = "wasm32")]
+    let budget_bytes = u64::MAX;
+
+    // Decoding and resampling leave the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| import_with_budget(s, p, budget_bytes))
 }
 
 fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Value> {
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`files` (a list of {path, map?}) is required"))?;
-    if files.len() > MAX_FILES {
-        return Err(bad(CMD, format!("at most {MAX_FILES} files at once")));
-    }
-
     let set_names: Vec<&str> = s.doc.project.texture_sets.iter().map(|set| set.name.as_str()).collect();
     let mut slots: BTreeMap<(usize, BakedMap), BTreeMap<u32, &str>> = BTreeMap::new();
     let mut unmatched = Vec::new();
@@ -80,25 +78,40 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
         for ((ts, map), tiles) in &slots {
             let (width, height) = image_map_size(s, CMD, *ts)?;
             let map_bytes = u64::from(width) * u64::from(height) * map.components() as u64 * size_of::<f32>() as u64;
-            reserve_bytes(&mut remaining_bytes, map_bytes)?;
 
             let mut images = BTreeMap::new();
             for (tile, path) in tiles {
+                let slot = MeshMapSlot { texture_set: *ts, map: *map, tile: *tile };
+                let source = ResourceSource { mesh_map: Some(slot), ..file_source(path) };
                 let bytes = read_image_file(CMD, path, remaining_bytes)?;
                 reserve_bytes(&mut remaining_bytes, bytes.len() as u64)?;
 
-                let bytes_per_texel = size_of::<[f32; 4]>() as u64;
-                let name = s.add_image_resource(path, bytes, remaining_bytes / bytes_per_texel)?;
+                let (retained, peak) = texturecraft_formats::image_pixel_bytes(&bytes, 0).map_err(|error| bad(CMD, format!("{path}: {error}")))?;
+                if peak > remaining_bytes {
+                    return Err(bad(CMD, "the decoded image exceeds the import memory budget"));
+                }
+
+                reserve_bytes(&mut remaining_bytes, retained)?;
+                let name = s.add_image_resource(path, bytes)?;
+
+                // The slot follows only its latest file
+                for earlier in s.doc.project.resource_sources.values_mut().filter(|earlier| earlier.mesh_map == Some(slot)) {
+                    earlier.mesh_map = None;
+                }
+                s.doc.project.resource_sources.insert(name.clone(), source);
+
                 let image = s.images.get(&name).ok_or_else(|| bad(CMD, format!("no decoded image `{name}`")))?;
-                reserve_bytes(&mut remaining_bytes, u64::from(image.width) * u64::from(image.height) * bytes_per_texel)?;
                 images.insert(*tile, image.clone());
                 assigned.push(json!({"path": path, "ts": ts, "map": map.id()}));
             }
+
+            reserve_bytes(&mut remaining_bytes, map_bytes)?;
             use_images(s, CMD, *ts, *map, &images)?;
         }
         Ok(assigned)
     });
-    // A failed edit leaves the document as it was; forget the images it decoded
+
+    // Forget images decoded during an edit that rolled back
     if result.is_err() {
         s.sync_images();
     }

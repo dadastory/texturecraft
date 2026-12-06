@@ -4,11 +4,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BakeSettings, BakedMap, Channel, ChannelFormat, CoreError, Effect, Layer, LayerId, LayerKind, Result};
+use crate::{
+    BakeSettings, BakeSource, BakeSyncGroup, BakedMap, Channel, ChannelFormat, ContentsOffset, CoreError, Effect, HeightToNormalMethod, Layer, LayerId,
+    LayerKind, Result, UvPaddingMode,
+};
 
-pub const FORMAT_VERSION: u32 = 2;
+pub use crate::env_alignment::EnvAlignment;
+pub use crate::shadow_mode::ShadowMode;
 
-/// Maximum group nesting (also bounds recursion over hostile project files)
+/// Latest project file format that TextureCraft can read.
+pub const FORMAT_VERSION: u32 = REBUILT_MESH_UVS_VERSION;
+
+/// First format whose baked bent normal maps are in tangent space
+pub const TANGENT_BENT_NORMAL_VERSION: u32 = 3;
+
+/// First format that can reopen a project using rebuilt mesh UVs.
+pub const REBUILT_MESH_UVS_VERSION: u32 = 4;
+
+/// Maximum folder nesting: adding or moving a layer deeper is refused with a message, and the
+/// layer stack shows every level
 pub const MAX_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -25,11 +39,43 @@ pub enum NormalMixing {
     Replace,
 }
 
+impl NormalMixing {
+    pub const ALL: [NormalMixing; 2] = [NormalMixing::Combine, NormalMixing::Replace];
+
+    /// Stable id for commands and inspect
+    pub fn id(self) -> &'static str {
+        match self {
+            NormalMixing::Combine => "combine",
+            NormalMixing::Replace => "replace",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<NormalMixing> {
+        NormalMixing::ALL.into_iter().find(|mixing| mixing.id() == id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AoMixing {
     #[default]
     Multiply,
     None,
+}
+
+impl AoMixing {
+    pub const ALL: [AoMixing; 2] = [AoMixing::Multiply, AoMixing::None];
+
+    /// Stable id for commands and inspect
+    pub fn id(self) -> &'static str {
+        match self {
+            AoMixing::Multiply => "multiply",
+            AoMixing::None => "none",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<AoMixing> {
+        AoMixing::ALL.into_iter().find(|mixing| mixing.id() == id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,15 +85,28 @@ pub struct TextureSet {
     pub description: String,
     /// Material index in the mesh this set paints.
     pub material: usize,
-    /// Power of two, 128..=8192.
+    /// Texels across: a power of two, 128..=8192 (the side of a square set)
     pub resolution: u32,
+    /// Texels down when they differ from `resolution` (a power of two, 128..=8192); sets with per-tile resolutions stay square
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_height: Option<u32>,
+    /// Channels and their storage formats; see [`TextureSet::formats`] for what they hold
     pub channels: Vec<(Channel, ChannelFormat)>,
+    /// Whether channels hold their formats' precision; until a format is set every channel keeps 16 bits, what TextureCraft always stored
+    #[serde(default)]
+    pub format_precision: bool,
     /// Top-level layers, bottom → top.
     pub stack: Vec<LayerId>,
     #[serde(default)]
     pub normal_mixing: NormalMixing,
     #[serde(default)]
     pub ao_mixing: AoMixing,
+    /// Height to normal method; projects without it keep Smooth, the filter their exports already used
+    #[serde(default)]
+    pub height_to_normal: HeightToNormalMethod,
+    /// UV padding; projects without it keep padding from island edges (2D), the padding they were made with
+    #[serde(default)]
+    pub uv_padding: UvPaddingMode,
     /// Height-to-normal strength.
     #[serde(default = "one")]
     pub height_strength: f32,
@@ -56,6 +115,12 @@ pub struct TextureSet {
     /// Mesh maps that have been baked (pixels live with the engine / project file).
     #[serde(default)]
     pub baked: BTreeSet<BakedMap>,
+    /// What each baked map was baked from; a map without a record (imported, or older project) is never out of date
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bake_sources: BTreeMap<BakedMap, BakeSource>,
+    /// The one mesh map the app rebakes by itself when what it is baked from changes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_rebake: Option<BakedMap>,
     #[serde(default = "yes")]
     pub visible: bool,
     /// UDIM numbers of the UV tiles this set paints, ascending (UV tiles mode);
@@ -140,6 +205,7 @@ pub use crate::block_scales::BlockScales;
 fn one() -> f32 {
     1.0
 }
+
 fn yes() -> bool {
     true
 }
@@ -151,13 +217,19 @@ impl TextureSet {
             description: String::new(),
             material,
             resolution,
+            resolution_height: None,
             channels: Channel::DEFAULT_SET.iter().map(|c| (*c, ChannelFormat::default_for(*c))).collect(),
+            format_precision: false,
             stack: Vec::new(),
             normal_mixing: NormalMixing::Combine,
             ao_mixing: AoMixing::Multiply,
+            height_to_normal: HeightToNormalMethod::Smooth,
+            uv_padding: UvPaddingMode::Space2d,
             height_strength: 1.0,
             bake: BakeSettings::default(),
             baked: BTreeSet::new(),
+            bake_sources: BTreeMap::new(),
+            auto_rebake: None,
             visible: true,
             uv_tiles: Vec::new(),
             bake_excluded_tiles: BTreeSet::new(),
@@ -174,17 +246,61 @@ impl TextureSet {
         self.uv_tiles.is_empty() || self.uv_tiles.iter().any(|tile| !self.bake_excluded_tiles.contains(tile))
     }
 
+    /// Fingerprint of the shared bake settings (not the set's check) and baked UV tiles (not their working resolutions)
+    pub fn bake_settings_fingerprint(&self) -> u64 {
+        let mut common = self.bake.common;
+        common.is_enabled = true;
+        let shared = (common, &self.bake.high_poly, &self.bake.cage, &self.bake.skew, &self.uv_tiles, &self.bake_excluded_tiles);
+        crate::fingerprint(serde_json::to_string(&shared).unwrap_or_default().as_bytes())
+    }
+
+    /// Fingerprint of `map`'s own bake settings (not whether it is checked)
+    pub fn map_settings_fingerprint(&self, map: BakedMap) -> u64 {
+        crate::fingerprint(self.bake.maps.parameters_json(map).to_string().as_bytes())
+    }
+
     /// Height strength for slopes measured over the whole texture width (the viewport shader,
     /// the path tracer): a UV tile atlas is one tile per column wide.
     pub fn atlas_height_strength(&self) -> f32 {
         self.height_strength / self.tile_grid().map_or(1.0, |g| g.cols as f32)
     }
 
-    /// Texels across and down: [`TextureSet::block_resolution`] per block of the atlas grid.
+    /// Columns over rows of the atlas grid (1 for a classic set): how much more slopes down the texture tilt than across it, as in export per block
+    pub fn atlas_height_y_factor(&self) -> f32 {
+        self.tile_grid().map_or(1.0, |g| g.cols as f32 / g.rows.max(1) as f32)
+    }
+
+    /// Whether the height slope joins the shaded normal ([`NormalMixing::Replace`] leaves it out)
+    pub fn height_in_normal(&self) -> bool {
+        self.normal_mixing == NormalMixing::Combine
+    }
+
+    /// Texels across and down: [`TextureSet::block_size`] per block of the atlas grid
     pub fn size(&self) -> (u32, u32) {
         let (cols, rows) = self.tile_grid().map_or((1, 1), |g| (g.cols, g.rows));
+        let (width, height) = self.block_size();
+        (width.saturating_mul(cols), height.saturating_mul(rows))
+    }
+
+    /// Texels down of the set's size (`resolution` for a square set)
+    pub fn height(&self) -> u32 {
+        self.resolution_height.unwrap_or(self.resolution)
+    }
+
+    /// Set the size to `width × height` (`height` stored only when it differs)
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        self.resolution = width;
+        self.resolution_height = (height != width).then_some(height);
+    }
+
+    /// Texels across and down of an atlas block: the set's size, or the largest tile resolution square when tiles have their own
+    pub fn block_size(&self) -> (u32, u32) {
+        if self.tile_resolutions.is_empty() {
+            return (self.resolution, self.height());
+        }
+
         let block = self.block_resolution();
-        (block.saturating_mul(cols), block.saturating_mul(rows))
+        (block, block)
     }
 
     /// Texels per side of UV tile `udim` (its override, else `resolution`).
@@ -192,12 +308,12 @@ impl TextureSet {
         self.tile_resolutions.get(&udim).copied().unwrap_or(self.resolution)
     }
 
-    /// Texels per side of an atlas block: the largest tile resolution (`resolution` for a
-    /// classic set or one without overrides).
+    /// Texels across an atlas block: the largest tile resolution (`resolution` without overrides); see [`TextureSet::block_size`]
     pub fn block_resolution(&self) -> u32 {
         if self.tile_resolutions.is_empty() {
             return self.resolution;
         }
+
         self.uv_tiles.iter().map(|t| self.tile_resolution(*t)).max().unwrap_or(self.resolution)
     }
 
@@ -207,14 +323,38 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() || !self.uv_tiles.contains(&udim) {
             return 1.0;
         }
+
         (self.tile_resolution(udim) as f32 / self.block_resolution().max(1) as f32).clamp(1e-3, 1.0)
+    }
+
+    /// Equal overrides still fill every block, so the atlas needs no coordinate conversion.
+    pub fn has_mixed_tile_sizes(&self) -> bool {
+        if self.tile_resolutions.is_empty() {
+            return false;
+        }
+
+        let mut sizes = self.uv_tiles.iter().map(|&tile| self.tile_resolution(tile));
+        let Some(first) = sizes.next() else { return false };
+        sizes.any(|size| size != first)
     }
 
     /// [`TextureSet::tile_scale`] of every atlas block, to look up by atlas texel.
     pub fn block_scales(&self) -> BlockScales {
-        let Some(g) = self.tile_grid().filter(|_| !self.tile_resolutions.is_empty()) else { return BlockScales::default() };
-        let scales = (0..g.rows).flat_map(|by| (0..g.cols).map(move |bx| g.udim(bx, by))).map(|u| self.tile_scale(u)).collect();
-        BlockScales { block: self.block_resolution(), cols: g.cols, scales }
+        if !self.has_mixed_tile_sizes() {
+            return BlockScales::default();
+        }
+
+        let Some(grid) = self.tile_grid() else { return BlockScales::default() };
+
+        let block = self.block_resolution();
+        let mut scales = vec![1.0; (grid.rows * grid.cols) as usize];
+        for &tile in &self.uv_tiles {
+            if let Some((column, row)) = grid.block(tile) {
+                scales[(row * grid.cols + column) as usize] = (self.tile_resolution(tile) as f32 / block.max(1) as f32).clamp(1e-3, 1.0);
+            }
+        }
+
+        BlockScales { block, cols: grid.cols, scales }
     }
 
     /// Scale of the tile holding mesh UV `uv` (v down) and that tile's origin corner.
@@ -228,6 +368,7 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() {
             return grid.to_atlas(uv);
         }
+
         let (s, [c, r]) = self.tile_at(centroid);
         grid.to_atlas([c + (uv[0] - c) * s, r + (uv[1] - r) * s])
     }
@@ -238,6 +379,7 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() {
             return m;
         }
+
         let (s, [c, r]) = self.tile_at(m);
         [c + (m[0] - c) / s, r + (m[1] - r) / s]
     }
@@ -248,6 +390,49 @@ impl TextureSet {
 
     pub fn channel_list(&self) -> Vec<Channel> {
         self.channels.iter().map(|(c, _)| *c).collect()
+    }
+
+    /// Channels the viewport can display individually, in texture-set order.
+    pub fn viewport_channels(&self) -> impl Iterator<Item = Channel> + '_ {
+        self.channels.iter().map(|(channel, _)| *channel).filter(|channel| channel.is_shaded())
+    }
+
+    /// The channels with the formats they are stored in (8-bit ones read as 16-bit without `format_precision`)
+    pub fn formats(&self) -> Vec<(Channel, ChannelFormat)> {
+        self.iter_formats().collect()
+    }
+
+    /// The effective storage formats in texture-set order
+    pub fn iter_formats(&self) -> impl Iterator<Item = (Channel, ChannelFormat)> + '_ {
+        self.channels.iter().map(|&(channel, format)| (channel, if self.format_precision { format } else { format.at_least_16_bit() }))
+    }
+
+    /// Add channel `c` in its default format (16-bit or more until a format is set, see [`TextureSet::formats`]); false when present
+    pub fn add_channel(&mut self, c: Channel) -> bool {
+        if self.has_channel(c) {
+            return false;
+        }
+
+        let format = ChannelFormat::default_for(c);
+        self.channels.push((c, if self.format_precision { format.at_least_16_bit() } else { format }));
+        self.channels.sort_by_key(|(c, _)| c.index());
+        true
+    }
+
+    /// Store channel `target` in `format` (false when the set lacks it); the other channels keep what they hold
+    pub fn set_channel_format(&mut self, target: Channel, format: ChannelFormat) -> bool {
+        if !self.has_channel(target) {
+            return false;
+        }
+
+        self.channels = self.formats();
+        self.format_precision = true;
+        for (channel, stored) in &mut self.channels {
+            if *channel == target {
+                *stored = format;
+            }
+        }
+        true
     }
 }
 
@@ -272,6 +457,14 @@ pub struct DisplaySettings {
     /// Degrees.
     pub env_rotation: f32,
     pub shadows: bool,
+    /// What the environment turns with.
+    pub env_alignment: EnvAlignment,
+    /// The shadow map's quality (shadows only).
+    pub shadow_mode: ShadowMode,
+    /// How dark the shadows are, 0..1 (1 = the key light is fully blocked).
+    pub shadow_opacity: f32,
+    /// A single-channel view shows the channel flat, without lighting (off: the channel on a lit neutral material).
+    pub solo_unlit: bool,
     pub tone_mapping: ToneMapping,
     pub fov: f32,
     pub post_effects: bool,
@@ -295,10 +488,20 @@ pub struct DisplaySettings {
     pub scatter_color: [f32; 3],
     /// Subsurface scattering mean free path as a fraction of the mesh's bounding radius.
     pub scatter_radius: f32,
-    /// Index of refraction of transmissive surfaces (where the Transmission channel is painted).
+    /// Index of refraction for transmission and, when enabled, dielectric reflectance.
     pub ior: f32,
+    /// Use IOR to determine dielectric reflectance at normal incidence in Metallic/Roughness.
+    pub ior_specular: bool,
     /// Depth of field of the viewport and the path tracer (thin lens).
     pub dof: DepthOfField,
+    /// The selected fill's projection gizmos show in the 3D view (the Projection row's eye)
+    #[serde(skip_serializing_if = "is_shown")]
+    pub projection_gizmos: bool,
+}
+
+/// Whether a view flag is at its default, shown (saved projects then stay as they were)
+fn is_shown(shown: &bool) -> bool {
+    *shown
 }
 
 /// A thin-lens camera's depth of field (Display settings: focus distance and aperture).
@@ -335,11 +538,14 @@ pub struct Camera {
     /// Vertical field of view, degrees (orthographic: the view height at `distance`).
     pub fov: f32,
     pub ortho: bool,
+    /// Free-camera quaternion in x, y, z, w order, when the view was saved in free mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<[f32; 4]>,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Camera { name: "Camera".into(), target: [0.0; 3], yaw: 0.0, pitch: 0.0, distance: 5.0, fov: 40.0, ortho: false }
+        Camera { name: "Camera".into(), target: [0.0; 3], yaw: 0.0, pitch: 0.0, distance: 5.0, fov: 40.0, ortho: false, orientation: None }
     }
 }
 
@@ -349,10 +555,35 @@ pub const ENVIRONMENTS: [&str; 6] = ["Studio Soft", "Studio Contrast", "Overcast
 /// Prefix of [`DisplaySettings::environment`] naming an image resource.
 pub const ENV_RESOURCE_PREFIX: &str = "resource:";
 
+/// Original dielectric F0 multiplier for the Specular Level channel.
+pub const LEGACY_DIELECTRIC_F0_SCALE: f32 = 0.08;
+
+/// Project limits for the index of refraction.
+pub const MIN_INDEX_OF_REFRACTION: f32 = 1.0;
+pub const MAX_INDEX_OF_REFRACTION: f32 = 3.0;
+
 impl DisplaySettings {
     /// The image resource used as the environment, if any.
     pub fn environment_resource(&self) -> Option<&str> {
         self.environment.strip_prefix(ENV_RESOURCE_PREFIX)
+    }
+
+    /// Multiplier for Specular Level in the Metallic/Roughness model.
+    pub fn dielectric_f0_scale(&self) -> f32 {
+        if !self.ior_specular || self.spec_gloss || !self.ior.is_finite() {
+            return LEGACY_DIELECTRIC_F0_SCALE;
+        }
+
+        const AIR_INDEX_OF_REFRACTION: f32 = 1.0;
+
+        // Specular Level 0.5 corresponds to OpenPBR specular weight 1
+        const SPECULAR_LEVEL_TO_WEIGHT_SCALE: f32 = 2.0;
+        let ior = self.ior.clamp(MIN_INDEX_OF_REFRACTION, MAX_INDEX_OF_REFRACTION);
+        let contrast = ior - AIR_INDEX_OF_REFRACTION;
+        let index_sum = ior + AIR_INDEX_OF_REFRACTION;
+
+        // Square before dividing so IOR 1.5 rounds to the legacy multiplier
+        SPECULAR_LEVEL_TO_WEIGHT_SCALE * contrast.powi(2) / index_sum.powi(2)
     }
 }
 
@@ -365,6 +596,10 @@ impl Default for DisplaySettings {
             env_blur: 0.35,
             env_rotation: 0.0,
             shadows: false,
+            env_alignment: EnvAlignment::World,
+            shadow_mode: ShadowMode::Lightweight,
+            shadow_opacity: 1.0,
+            solo_unlit: true,
             tone_mapping: ToneMapping::AcesFilmic,
             fov: 40.0,
             post_effects: false,
@@ -380,7 +615,9 @@ impl Default for DisplaySettings {
             scatter_color: [1.0, 0.4, 0.25],
             scatter_radius: 0.1,
             ior: 1.5,
+            ior_specular: false,
             dof: DepthOfField::default(),
+            projection_gizmos: true,
         }
     }
 }
@@ -395,6 +632,10 @@ pub struct Project {
     /// it, so parts the file leaves unnamed get the same name (from it) as on import.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mesh_file: String,
+    /// The mesh UVs were rebuilt on import. The project file keeps the generated layout for
+    /// reopening; reimporting the mesh from a file rebuilds them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_rebuild_uvs: bool,
     /// Where the mesh file was imported from (the project's "3D mesh path"). Reimport mesh reads
     /// it again from there, so edits made to the file since are picked up. Empty when unknown
     /// (built-in meshes, web imports, projects saved before it was kept).
@@ -408,15 +649,23 @@ pub struct Project {
     /// Saved and imported cameras (the viewport's default camera is not in the list).
     #[serde(default)]
     pub cameras: Vec<Camera>,
+    /// The project's colour swatches (linear RGB), in the order they were added; projects without any save none
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swatches: Vec<[f32; 3]>,
+    /// The files image resources were imported from, by resource name (the Resources Updater
+    /// reads them again). Resources made in the app or imported without a file path have none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_sources: BTreeMap<String, crate::ResourceSource>,
 }
 
 impl Project {
     pub fn new(name: impl Into<String>, mesh: impl Into<String>) -> Project {
         Project {
-            format_version: FORMAT_VERSION,
+            format_version: TANGENT_BENT_NORMAL_VERSION,
             name: name.into(),
             mesh: mesh.into(),
             mesh_file: String::new(),
+            mesh_rebuild_uvs: false,
             mesh_path: String::new(),
             normal_format: NormalFormat::OpenGl,
             texture_sets: Vec::new(),
@@ -424,7 +673,14 @@ impl Project {
             next_id: 1,
             display: DisplaySettings::default(),
             cameras: Vec::new(),
+            swatches: Vec::new(),
+            resource_sources: BTreeMap::new(),
         }
+    }
+
+    /// The on-disk version that preserves the project's UV layout when read back.
+    pub fn save_format_version(&self) -> u32 {
+        if self.mesh_rebuild_uvs { self.format_version.max(REBUILT_MESH_UVS_VERSION) } else { self.format_version }
     }
 
     pub fn alloc_id(&mut self) -> LayerId {
@@ -436,13 +692,32 @@ impl Project {
     pub fn texture_set(&self, ts: usize) -> Result<&TextureSet> {
         self.texture_sets.get(ts).ok_or(CoreError::NoTextureSet(ts))
     }
+
     pub fn texture_set_mut(&mut self, ts: usize) -> Result<&mut TextureSet> {
         self.texture_sets.get_mut(ts).ok_or(CoreError::NoTextureSet(ts))
+    }
+
+    /// The texture sets an edit of `group` on texture set `active` reaches: every set sharing `group` with it, or `active` alone
+    pub fn bake_synced_sets(&self, active: usize, group: BakeSyncGroup) -> Vec<usize> {
+        match self.texture_sets.get(active) {
+            Some(set) if set.bake.sync.shares(group) => {
+                self.texture_sets.iter().enumerate().filter(|(_, set)| set.bake.sync.shares(group)).map(|(index, _)| index).collect()
+            }
+            Some(_) => vec![active],
+            None => Vec::new(),
+        }
+    }
+
+    /// The set whose `group` settings the sets joining a sync of `members` take: one of them already sharing the group, else `active` when it is one of them, else the first
+    pub fn bake_sync_source(&self, group: BakeSyncGroup, members: &[usize], active: usize) -> Option<usize> {
+        let staying = members.iter().copied().find(|index| self.texture_sets.get(*index).is_some_and(|set| set.bake.sync.shares(group)));
+        staying.or_else(|| members.contains(&active).then_some(active)).or_else(|| members.first().copied())
     }
 
     pub fn layer(&self, id: LayerId) -> Result<&Layer> {
         self.layers.get(&id).ok_or(CoreError::NoLayer(id))
     }
+
     pub fn layer_mut(&mut self, id: LayerId) -> Result<&mut Layer> {
         self.layers.get_mut(&id).ok_or(CoreError::NoLayer(id))
     }
@@ -453,6 +728,7 @@ impl Project {
             if let Some(i) = set.stack.iter().position(|x| *x == id) {
                 return Some((ts, None, i));
             }
+
             if let Some((parent, i)) = self.find_in(&set.stack, id, 0) {
                 return Some((ts, Some(parent), i));
             }
@@ -464,12 +740,14 @@ impl Project {
         if depth > MAX_DEPTH {
             return None;
         }
+
         for g in list {
             let Some(layer) = self.layers.get(g) else { continue };
             let kids = layer.children();
             if let Some(i) = kids.iter().position(|x| *x == id) {
                 return Some((*g, i));
             }
+
             if let Some(found) = self.find_in(kids, id, depth + 1) {
                 return Some(found);
             }
@@ -496,6 +774,8 @@ impl Project {
         if self.layers.contains_key(&id) {
             return Err(CoreError::Invalid(format!("layer id {} already exists", id.0)));
         }
+
+        self.check_nesting(ts, layer.children(), above, inside)?;
         self.layers.insert(id, layer);
         let placed = match above {
             Some(target) if inside && self.layers.get(&target).is_some_and(Layer::is_group) => self.siblings_mut(ts, Some(target)).map(|kids| kids.push(id)),
@@ -509,7 +789,46 @@ impl Project {
             self.layers.remove(&id);
             return Err(e);
         }
+
         Ok(id)
+    }
+
+    /// Refuse a placement that would nest folders deeper than [`MAX_DEPTH`]: the layer whose
+    /// `children` these are goes above `above` (or inside it) in texture set `ts`
+    fn check_nesting(&self, ts: usize, children: &[LayerId], above: Option<LayerId>, inside: bool) -> Result<()> {
+        let placed_depth = match above {
+            Some(target) if inside && self.layers.get(&target).is_some_and(Layer::is_group) => self.depth_of(target) + 1,
+            Some(target) if self.locate(target).is_some_and(|(target_set, _, _)| target_set == ts) => self.depth_of(target),
+            _ => 0,
+        };
+        if placed_depth + self.levels_below(children, 0) > MAX_DEPTH {
+            return Err(CoreError::Invalid(format!("Folders can be nested at most {MAX_DEPTH} levels deep")));
+        }
+
+        Ok(())
+    }
+
+    /// The folders around layer `id`
+    fn depth_of(&self, id: LayerId) -> usize {
+        let mut depth = 0;
+        let mut at = id;
+        while depth <= MAX_DEPTH
+            && let Some((_, Some(parent), _)) = self.locate(at)
+        {
+            depth += 1;
+            at = parent;
+        }
+        depth
+    }
+
+    /// The levels of layers below a folder's `children` (0 when there are none)
+    fn levels_below(&self, children: &[LayerId], depth: usize) -> usize {
+        if depth > MAX_DEPTH {
+            return depth;
+        }
+
+        let child_levels = children.iter().filter_map(|child| self.layers.get(child)).map(|child| 1 + self.levels_below(child.children(), depth + 1));
+        child_levels.max().unwrap_or(0)
     }
 
     /// Remove a layer (and, for groups, everything inside). Returns the removed ids.
@@ -531,6 +850,7 @@ impl Project {
         if depth > MAX_DEPTH || out.contains(&id) {
             return;
         }
+
         out.push(id);
         if let Some(l) = self.layers.get(&id) {
             for c in l.children() {
@@ -556,14 +876,24 @@ impl Project {
         if Some(id) == target {
             return Ok(());
         }
+
         let (ts, parent, i) = self.locate(id).ok_or(CoreError::NoLayer(id))?;
         if let Some(t) = target {
+            let (target_set, _, _) = self.locate(t).ok_or(CoreError::NoLayer(t))?;
+            if target_set != ts {
+                return Err(CoreError::Invalid("layer move target belongs to another texture set".into()));
+            }
+
             let mut sub = Vec::new();
             self.collect_subtree(id, 0, &mut sub);
             if sub.contains(&t) {
                 return Err(CoreError::Invalid("cannot move a group into itself".into()));
             }
         }
+
+        // Refuse before the layer leaves its place, so a refused move changes nothing
+        let children = self.layers.get(&id).map(|layer| layer.children().to_vec()).unwrap_or_default();
+        self.check_nesting(ts, &children, target, inside)?;
         let list = self.siblings_mut(ts, parent)?;
         if i < list.len() {
             list.remove(i);
@@ -585,6 +915,7 @@ impl Project {
         if depth > MAX_DEPTH {
             return;
         }
+
         for id in list {
             out.push((*id, depth));
             if let Some(l) = self.layers.get(id) {
@@ -596,6 +927,22 @@ impl Project {
     /// Find an effect anywhere (mask or content stacks) by id: (owning layer, effect).
     pub fn effect(&self, id: LayerId) -> Option<(LayerId, &Effect)> {
         self.layers.values().find_map(|l| l.mask.iter().flat_map(|m| m.effects.iter()).chain(l.content_effects.iter()).find(|e| e.id == id).map(|e| (l.id, e)))
+    }
+
+    /// What reads anchor point `anchor`, bottom to top in its texture set: (layer, the effect reading it, or None for the layer's own fill)
+    pub fn anchor_readers(&self, anchor: LayerId) -> Vec<(LayerId, Option<LayerId>)> {
+        let Some((ts, _, _)) = self.effect(anchor).and_then(|(owner, _)| self.locate(owner)) else { return Vec::new() };
+        let mut out = Vec::new();
+        for layer in self.walk(ts).into_iter().filter_map(|(id, _)| self.layers.get(&id)) {
+            if let LayerKind::Fill(fill) = &layer.kind
+                && fill.sources.values().any(|s| s.anchor() == Some(anchor))
+            {
+                out.push((layer.id, None));
+            }
+            let effects = layer.mask.iter().flat_map(|m| m.effects.iter()).chain(layer.content_effects.iter());
+            out.extend(effects.filter(|e| e.reads(Some(anchor))).map(|e| (layer.id, Some(e.id))));
+        }
+        out
     }
 
     pub fn effect_mut(&mut self, id: LayerId) -> Option<&mut Effect> {
@@ -619,24 +966,37 @@ impl Project {
         if self.format_version > FORMAT_VERSION {
             return Err(CoreError::Invalid(format!("project format {} is newer than this TextureCraft supports ({FORMAT_VERSION})", self.format_version)));
         }
+
         if let Some(t) = self.texture_sets.iter().find(|t| !t.uv_tiles.is_empty() && (t.tile_grid().is_none() || !t.uv_tiles.is_sorted_by(|a, b| a < b))) {
             return Err(CoreError::Invalid(format!("texture set \"{}\" has invalid UV tiles {:?}", t.name, t.uv_tiles)));
         }
+
         let bad_tile_res = |t: &TextureSet| {
             t.tile_resolutions.iter().any(|(u, r)| !t.uv_tiles.contains(u) || !r.is_power_of_two() || !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(r))
         };
         if let Some(t) = self.texture_sets.iter().find(|t| bad_tile_res(t)) {
             return Err(CoreError::Invalid(format!("texture set \"{}\" has invalid UV tile resolutions {:?}", t.name, t.tile_resolutions)));
         }
+
+        let bad_height = |set: &TextureSet| {
+            set.resolution_height
+                .is_some_and(|height| !height.is_power_of_two() || !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&height) || !set.tile_resolutions.is_empty())
+        };
+        if let Some(set) = self.texture_sets.iter().find(|set| bad_height(set)) {
+            return Err(CoreError::Invalid(format!("texture set \"{}\" has an invalid height {:?}", set.name, set.resolution_height)));
+        }
+
         let mut seen = BTreeSet::new();
         for ts in 0..self.texture_sets.len() {
             for (id, depth) in self.walk(ts) {
                 if depth > MAX_DEPTH {
                     return Err(CoreError::Invalid("layer groups nested too deeply".into()));
                 }
+
                 if !self.layers.contains_key(&id) {
                     return Err(CoreError::Invalid(format!("stack references missing layer {}", id.0)));
                 }
+
                 if !seen.insert(id) {
                     return Err(CoreError::Invalid(format!("layer {} appears twice", id.0)));
                 }
@@ -657,6 +1017,7 @@ impl Project {
             if depth > 2 * MAX_DEPTH || !out.insert(id) {
                 continue;
             }
+
             if let Some(l) = self.layers.get(&id) {
                 todo.extend(l.children().iter().chain(l.instance_source().as_ref()).map(|c| (*c, depth + 1)));
             }
@@ -667,6 +1028,27 @@ impl Project {
     /// An instance layer that draws itself (through folders and other instances), if any.
     pub fn instance_cycle(&self) -> Option<LayerId> {
         self.layers.values().filter_map(|l| Some((l.id, l.instance_source()?))).find(|(id, s)| self.render_tree(&[*s]).contains(id)).map(|(id, _)| id)
+    }
+
+    /// The Scale and Rotation folder `id` lays on the fills inside it (none for any other layer)
+    pub fn contents_offset(&self, id: LayerId) -> ContentsOffset {
+        match self.layers.get(&id).map(|l| &l.kind) {
+            Some(LayerKind::Group { contents, .. }) => *contents,
+            _ => ContentsOffset::NONE,
+        }
+    }
+
+    /// The Scale and Rotation the folders holding layer `id` lay on its fills, combined from the outermost in
+    pub fn contents_around(&self, id: LayerId) -> ContentsOffset {
+        let mut folders = Vec::new();
+        let mut at = id;
+        while folders.len() <= MAX_DEPTH
+            && let Some((_, Some(parent), _)) = self.locate(at)
+        {
+            folders.push(parent);
+            at = parent;
+        }
+        folders.iter().rev().fold(ContentsOffset::NONE, |around, folder| around.then(self.contents_offset(*folder)))
     }
 
     /// The layer whose content `id` draws: itself, or an instance's source.
@@ -707,6 +1089,76 @@ mod tests {
         p
     }
 
+    #[test]
+    fn older_sets_without_the_new_fields_open_square_with_2d_padding_and_smooth_normals() {
+        let mut v = serde_json::to_value(TextureSet::new("a", 0, 256)).unwrap();
+        for field in ["resolution_height", "format_precision", "height_to_normal", "uv_padding"] {
+            v.as_object_mut().unwrap().remove(field);
+        }
+
+        let old: TextureSet = serde_json::from_value(v).unwrap();
+
+        assert_eq!(old.size(), (256, 256));
+        assert_eq!((old.uv_padding, old.height_to_normal), (UvPaddingMode::Space2d, HeightToNormalMethod::Smooth));
+    }
+
+    #[test]
+    fn sets_keep_16_bits_until_a_format_is_set_also_in_older_files() {
+        let new = TextureSet::new("a", 0, 128);
+        let mut v = serde_json::to_value(&new).unwrap();
+        v.as_object_mut().unwrap().remove("format_precision");
+        let mut old: TextureSet = serde_json::from_value(v).unwrap();
+        let format = |t: &TextureSet, c: Channel| t.formats().into_iter().find(|(x, _)| *x == c).map(|(_, f)| f);
+
+        assert_eq!(format(&new, Channel::Roughness), Some(ChannelFormat::L16));
+        assert_eq!(format(&old, Channel::Roughness), Some(ChannelFormat::L16));
+        assert_eq!(format(&old, Channel::BaseColor), Some(ChannelFormat::Rgb16));
+
+        assert!(old.set_channel_format(Channel::Metallic, ChannelFormat::L8));
+        assert_eq!(format(&old, Channel::Metallic), Some(ChannelFormat::L8));
+        assert_eq!(format(&old, Channel::Roughness), Some(ChannelFormat::L16), "the other channels keep their precision");
+        assert!(!old.set_channel_format(Channel::Emissive, ChannelFormat::L8), "a channel the set lacks");
+    }
+
+    #[test]
+    fn enabling_ior_at_the_default_preserves_legacy_reflectance() {
+        let mut display = DisplaySettings::default();
+        let legacy = display.dielectric_f0_scale();
+
+        display.ior_specular = true;
+
+        assert_eq!(display.dielectric_f0_scale(), legacy);
+    }
+
+    #[test]
+    fn dielectric_reflectance_clamps_ior_and_falls_back_for_non_finite_values() {
+        let scale_at = |ior| DisplaySettings { ior, ior_specular: true, ..DisplaySettings::default() }.dielectric_f0_scale();
+
+        assert_eq!(scale_at(0.5), scale_at(1.0));
+        assert_eq!(scale_at(1.0), 0.0);
+        assert!(scale_at(1.5) < scale_at(3.0));
+        assert_eq!(scale_at(4.0), scale_at(3.0));
+        assert_eq!(scale_at(f32::NAN), LEGACY_DIELECTRIC_F0_SCALE);
+        assert_eq!(scale_at(f32::INFINITY), LEGACY_DIELECTRIC_F0_SCALE);
+    }
+
+    #[test]
+    fn a_sync_takes_settings_from_a_staying_member_else_the_active_set_else_the_first() {
+        let group = BakeSyncGroup::Common;
+        let mut project = project();
+        for name in ["Legs", "Arms"] {
+            project.texture_sets.push(TextureSet::new(name, 0, 512));
+        }
+        for (index, set) in project.texture_sets.iter_mut().enumerate() {
+            set.bake.sync.set_shares(group, index == 2);
+        }
+
+        assert_eq!(project.bake_sync_source(group, &[0, 1, 2], 0), Some(2), "a member already sharing the group");
+        assert_eq!(project.bake_sync_source(group, &[0, 1], 1), Some(1), "the active set when it joins");
+        assert_eq!(project.bake_sync_source(group, &[0, 1], 2), Some(0), "else the first member");
+        assert_eq!(project.bake_sync_source(group, &[], 0), None);
+    }
+
     fn paint(p: &mut Project, name: &str) -> Layer {
         Layer::new(p.alloc_id(), name, LayerKind::Paint, &Channel::DEFAULT_SET)
     }
@@ -719,19 +1171,25 @@ mod tests {
         let b = paint(&mut p, "b");
         let b = p.insert_layer(0, b, None, false).unwrap();
         let gid = p.alloc_id();
-        let g = Layer::new(gid, "g", LayerKind::Group { children: vec![], collapsed: false }, &Channel::DEFAULT_SET);
+        let g = Layer::new(gid, "g", LayerKind::folder(), &Channel::DEFAULT_SET);
         p.insert_layer(0, g, Some(a), false).unwrap();
+
         assert_eq!(p.texture_sets[0].stack, vec![a, gid, b]);
+
         p.move_above(b, Some(gid), true).unwrap();
+
         assert_eq!(p.texture_sets[0].stack, vec![a, gid]);
         assert_eq!(p.layer(gid).unwrap().children(), &[b]);
         assert_eq!(p.locate(b), Some((0, Some(gid), 0)));
         assert!(p.move_above(gid, Some(b), true).is_err(), "a group cannot go inside itself");
+
         p.validate().unwrap();
         let removed = p.remove_layer(gid).unwrap();
+
         assert_eq!(removed, vec![gid, b]);
         assert_eq!(p.texture_sets[0].stack, vec![a]);
         assert!(p.layer(b).is_err());
+
         p.validate().unwrap();
     }
 
@@ -741,17 +1199,6 @@ mod tests {
         let l = Layer::new(p.alloc_id(), "Layer 1", LayerKind::Paint, &[]);
         p.insert_layer(0, l, None, false).unwrap();
         assert_eq!(p.next_layer_name(0, "Layer"), "Layer 2");
-    }
-
-    #[test]
-    fn serde_round_trip_is_stable() {
-        let mut p = project();
-        let l = paint(&mut p, "x");
-        p.insert_layer(0, l, None, false).unwrap();
-        let json = serde_json::to_string(&p).unwrap();
-        let back: Project = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, p);
-        assert_eq!(serde_json::to_string(&back).unwrap(), json);
     }
 
     #[test]
@@ -782,27 +1229,37 @@ mod tests {
         material.sources.insert(Channel::Roughness, Source::Uniform([0.2; 3]));
         l.content_effects = vec![
             Effect::new(fill, EffectKind::Material(material)),
-            Effect::new(hsl, EffectKind::Filter(Filter::Hsl { hue: 0.25, saturation: -0.5, lightness: 0.1 })),
+            Effect::new(hsl, EffectKind::Filter(Filter::Hsl { hue: 0.25, saturation: -0.5, lightness: 0.1, perceptive: false })),
             Effect::new(anchor, EffectKind::Anchor),
         ];
         let id = p.insert_layer(0, l, None, false).unwrap();
         let mut top = paint(&mut p, "y");
-        let source = Source::Anchor { anchor, channel: Channel::Height };
+        let source = Source::Anchor { anchor, channel: Channel::Height, ramp: Vec::new() };
         top.mask = Some(Mask {
-            effects: vec![Effect::new(p.alloc_id(), EffectKind::Fill { source, projection: Projection::default() })],
+            effects: vec![Effect::new(p.alloc_id(), EffectKind::Fill { source, projection: Projection::default(), sampling: Default::default() })],
             ..Mask::new(MaskBackground::Black)
         });
         p.insert_layer(0, top, Some(id), false).unwrap();
         let json = serde_json::to_string(&p).unwrap();
         let back: Project = serde_json::from_str(&json).unwrap();
+
         assert_eq!(back, p);
         assert_eq!(back.effect(anchor).map(|(owner, _)| owner), Some(id));
-        // Projects saved before content effects existed load with empty stacks.
+
+        // The mask fill of the layer above reads it
+        let top = back.layers.values().find(|l| l.name == "y").unwrap();
+        let reader = top.mask.as_ref().unwrap().effects[0].id;
+
+        assert_eq!(back.anchor_readers(anchor), vec![(top.id, Some(reader))]);
+        assert!(back.anchor_readers(LayerId(999)).is_empty());
+
+        // Projects saved before content effects existed load with empty stacks
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
         for l in v["layers"].as_object_mut().unwrap().values_mut() {
             l.as_object_mut().unwrap().remove("content_effects");
         }
         let old: Project = serde_json::from_value(v).unwrap();
+
         assert!(old.layers.values().all(|l| l.content_effects.is_empty()));
     }
 
@@ -814,18 +1271,80 @@ mod tests {
         let a = p.insert_layer(0, a, None, false).unwrap();
         let inst = Layer::new(p.alloc_id(), "a", LayerKind::Instance { source: a }, &[]);
         let inst = p.insert_layer(1, inst, None, false).unwrap();
+
         assert_eq!(p.content_layer(inst).map(|l| l.id), Some(a));
         assert_eq!(p.sets_drawing(a), vec![0, 1]);
         assert_eq!(p.sets_drawing(inst), vec![1]);
+
         p.validate().unwrap();
-        // A folder holding an instance of itself draws itself.
+
+        // A folder holding an instance of itself draws itself
         let gid = p.alloc_id();
-        p.insert_layer(1, Layer::new(gid, "g", LayerKind::Group { children: vec![], collapsed: false }, &[]), None, false).unwrap();
+        p.insert_layer(1, Layer::new(gid, "g", LayerKind::folder(), &[]), None, false).unwrap();
         let loop_id = p.alloc_id();
         p.insert_layer(1, Layer::new(loop_id, "g", LayerKind::Instance { source: gid }, &[]), Some(gid), true).unwrap();
+
         assert_eq!(p.instance_cycle(), Some(loop_id));
         assert!(p.validate().is_err());
         assert!(p.content_layer(LayerId(999)).is_none());
+    }
+
+    #[test]
+    fn folders_nest_up_to_the_limit_and_a_deeper_layer_is_refused_with_a_message() {
+        let mut p = project();
+        let folder = |p: &mut Project| {
+            Layer::new(p.alloc_id(), "g", LayerKind::Group { children: vec![], collapsed: false, contents: ContentsOffset::NONE, randomized: Vec::new() }, &[])
+        };
+        let top = folder(&mut p);
+        let mut innermost = p.insert_layer(0, top, None, false).unwrap();
+        for _ in 0..MAX_DEPTH {
+            let next = folder(&mut p);
+            innermost = p.insert_layer(0, next, Some(innermost), true).unwrap();
+        }
+        let loose = folder(&mut p);
+        let loose = p.insert_layer(0, loose, None, false).unwrap();
+
+        let deeper = folder(&mut p);
+        let refused = p.insert_layer(0, deeper, Some(innermost), true);
+        let moved = p.move_above(loose, Some(innermost), true);
+
+        assert!(p.validate().is_ok(), "{MAX_DEPTH} levels below the top are allowed");
+        assert!(refused.unwrap_err().to_string().contains("nested at most"));
+        assert!(moved.is_err());
+        assert_eq!(p.locate(loose).map(|(_, parent, _)| parent), Some(None), "a refused move leaves the layer where it was");
+    }
+
+    #[test]
+    fn folder_offsets_load_as_none_from_old_saves_save_only_when_set_and_combine_inward() {
+        let mut p = project();
+        let folder = |p: &mut Project, contents: ContentsOffset| {
+            Layer::new(p.alloc_id(), "g", LayerKind::Group { children: vec![], collapsed: false, contents, randomized: Vec::new() }, &[])
+        };
+        let outer = folder(&mut p, ContentsOffset::new(2.0, 30.0));
+        let outer = p.insert_layer(0, outer, None, false).unwrap();
+        let inner = folder(&mut p, ContentsOffset::new(1.5, -10.0));
+        let inner = p.insert_layer(0, inner, Some(outer), true).unwrap();
+        let a = paint(&mut p, "a");
+        let a = p.insert_layer(0, a, Some(inner), true).unwrap();
+        let top = paint(&mut p, "top");
+        let top = p.insert_layer(0, top, None, false).unwrap();
+
+        assert_eq!(p.contents_around(a), ContentsOffset { scale: 3.0, rotation: 20.0 });
+        assert_eq!(p.contents_around(inner), ContentsOffset::new(2.0, 30.0));
+        assert_eq!(
+            (p.contents_around(outer), p.contents_around(top), p.contents_offset(a)),
+            (ContentsOffset::NONE, ContentsOffset::NONE, ContentsOffset::NONE)
+        );
+
+        // A folder saved before folders had an offset has none, and one without an offset saves as before
+        let old: LayerKind = serde_json::from_str(r#"{"Group":{"children":[],"collapsed":true}}"#).unwrap();
+
+        assert_eq!(old, LayerKind::Group { children: vec![], collapsed: true, contents: ContentsOffset::NONE, randomized: Vec::new() });
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"Group":{"children":[],"collapsed":true}}"#);
+
+        let saved = serde_json::to_string(&p).unwrap();
+
+        assert_eq!(serde_json::from_str::<Project>(&saved).unwrap().contents_around(a), p.contents_around(a));
     }
 
     #[test]
@@ -878,6 +1397,50 @@ mod tests {
             q.texture_sets[0].tile_resolutions = [bad].into_iter().collect();
             assert!(q.validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn atlas_slopes_along_each_side_match_a_block_in_wide_tall_and_square_grids() {
+        let mut t = TextureSet::new("a", 0, 256);
+        t.height_strength = 3.0;
+        for tiles in [vec![1001, 1002], vec![1001, 1011], vec![1001, 1002, 1011, 1012], vec![1001, 1002, 1003]] {
+            t.uv_tiles = tiles;
+            let ((width, height), (block_width, block_height)) = (t.size(), t.block_size());
+
+            let across = t.atlas_height_strength() * width as f32;
+            let down = t.atlas_height_strength() * t.atlas_height_y_factor() * height as f32;
+
+            assert_eq!(across, t.height_strength * block_width as f32, "{:?}", t.uv_tiles);
+            assert_eq!(down, t.height_strength * block_height as f32, "{:?}", t.uv_tiles);
+        }
+    }
+
+    #[test]
+    fn non_square_sets_are_wider_than_tall_per_block_and_stay_square_with_tile_sizes() {
+        let mut p = project();
+        let t = &mut p.texture_sets[0];
+        t.set_size(1024, 256);
+        let (w, h) = t.size();
+        assert!(w > h, "{:?}", t.size());
+        t.uv_tiles = vec![1001, 1011];
+
+        // Tiles stack down, each block keeping the set's shape
+        assert_eq!(t.size(), (w, h * 2));
+        p.validate().unwrap();
+
+        // A height must be a valid size, and per-tile sizes need a square set
+        for bad in [Some(100), Some(16384)] {
+            let mut q = p.clone();
+            q.texture_sets[0].resolution_height = bad;
+            assert!(q.validate().is_err(), "{bad:?}");
+        }
+        let mut q = p.clone();
+        q.texture_sets[0].tile_resolutions.insert(1011, 128);
+        assert!(q.validate().is_err());
+
+        // The same size both ways is stored as square
+        p.texture_sets[0].set_size(512, 512);
+        assert_eq!(p.texture_sets[0].resolution_height, None);
     }
 
     #[test]

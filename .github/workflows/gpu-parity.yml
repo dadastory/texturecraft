@@ -1,0 +1,23 @@
+name: GPU parity
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04","windows-latest"]'
+      tools: ""
+      craft-fonts-ref: aced4137c022f1f587624d48e81ec77e1914a9cc
+      dev-strip: true
+      timeout-minutes: 60
+      packages: >-
+        mesa-vulkan-drivers libxkbcommon-dev libwayland-dev libx11-dev
+        libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev
+      command: bash .github/scripts/gpu-parity.sh
+      windows-command: bash .github/scripts/gpu-parity.sh --dx12-fxc

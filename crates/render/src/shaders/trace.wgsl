@@ -7,8 +7,7 @@ const PI: f32 = 3.14159265358979;
 const TAU: f32 = 6.28318530717959;
 const BIG: f32 = 3.0e38;
 const WALK_STEPS: u32 = 48u;
-const MAX_SETS: u32 = 256u;
-
+// The host sizes SET_ENTRIES to the device in groups of four
 struct Params {
     inv_vp: mat4x4<f32>,
     forward: vec4<f32>, // xyz camera forward, w ray offset (eps)
@@ -17,9 +16,11 @@ struct Params {
     env: vec4<f32>,     // sin and cos of the environment rotation
     sigma: vec4<f32>,   // subsurface extinction per color channel
     eye: vec4<f32>,     // camera position
-    lens: vec4<f32>,    // focus depth along the view axis, lens radius (0: pinhole), transmission IOR
-    // Per texture set (array layer): width, height, bit mask of 1×1 placeholder kinds, height strength.
-    sets: array<vec4<f32>, MAX_SETS>,
+    lens: vec4<f32>,    // focus depth along the view axis, lens radius (0: pinhole), transmission IOR, dielectric F0 scale
+    // Per texture set (array layer): width, height, bit mask of 1×1 placeholder kinds (bit 8: Smooth (Sobel) height to normal), height strength
+    sets: array<vec4<f32>, SET_ENTRIES>,
+    // Per texture set, four to an entry: how much more the height slope tilts down the texture than across it
+    height_y_factors: array<vec4<f32>, SET_ENTRIES / 4u>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -209,14 +210,37 @@ fn occluded(o: vec3<f32>, d: vec3<f32>) -> bool {
 
 // ---- Materials ----
 
-// Texel of `uv` (nearest, wrapped) in kind `k` of layer `layer`, offset by (dx, dy).
-fn texel(layer: u32, k: u32, uv: vec2<f32>, dx: i32, dy: i32) -> vec2<i32> {
+// Match the axial and Sobel kernels in HeightToNormalMethod::slope
+fn height_slope(layer: u32, uv: vec2<f32>, sobel: bool) -> vec2<f32> {
+    let r = textureLoad(t_height, texel(layer, 3u, uv, 1, 0, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let l = textureLoad(t_height, texel(layer, 3u, uv, -1, 0, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let d = textureLoad(t_height, texel(layer, 3u, uv, 0, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let u = textureLoad(t_height, texel(layer, 3u, uv, 0, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    if (!sobel) {
+        return vec2<f32>(r - l, d - u) * 0.5;
+    }
+
+    let ru = textureLoad(t_height, texel(layer, 3u, uv, 1, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let rd = textureLoad(t_height, texel(layer, 3u, uv, 1, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let lu = textureLoad(t_height, texel(layer, 3u, uv, -1, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let ld = textureLoad(t_height, texel(layer, 3u, uv, -1, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    return vec2<f32>(ru + 2.0 * r + rd - lu - 2.0 * l - ld, ld + 2.0 * d + rd - lu - 2.0 * u - ru) / 8.0;
+}
+
+// Wrap in the source texture before mapping the sample into its array layer
+fn texel(layer: u32, k: u32, uv: vec2<f32>, dx: i32, dy: i32, band_height: i32) -> vec2<i32> {
     let info = P.sets[layer];
     let small = ((u32(info.z) >> k) & 1u) == 1u;
     let dims = select(max(vec2<i32>(info.xy), vec2<i32>(1)), vec2<i32>(1), small);
     let x = i32(floor(uv.x * f32(dims.x))) + dx;
     let y = i32(floor(uv.y * f32(dims.y))) + dy;
-    return vec2<i32>(((x % dims.x) + dims.x) % dims.x, ((y % dims.y) + dims.y) % dims.y);
+    let wrapped = vec2<i32>(((x % dims.x) + dims.x) % dims.x, ((y % dims.y) + dims.y) % dims.y);
+    if (wrapped.y < band_height) {
+        return wrapped;
+    }
+
+    // The upload lays successive vertical bands side by side
+    return vec2<i32>(wrapped.x + (wrapped.y / band_height) * dims.x, wrapped.y % band_height);
 }
 
 struct Surface {
@@ -254,6 +278,10 @@ fn rnm(base: vec3<f32>, detail: vec3<f32>) -> vec3<f32> {
     return normalize_or(t * dot(t, u) - u * t.z, vec3<f32>(0.0, 0.0, 1.0));
 }
 
+// Roughness floors keep specular lobes finite
+const SPECULAR_ROUGHNESS_FLOOR: f32 = 0.045;
+const SHEEN_ROUGHNESS_FLOOR: f32 = 0.07;
+
 fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
     let p0 = tri_p(hit.idx, 0u);
     let p1 = tri_p(hit.idx, 1u);
@@ -272,36 +300,38 @@ fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
     if (!front) {
         geo = -geo;
     }
+
     if (dot(n_geo, geo) < 0.0) {
         n_geo = -n_geo;
     }
+
     let a0 = verts[ix.x * 2u + 1u];
     let a1 = verts[ix.y * 2u + 1u];
     let a2 = verts[ix.z * 2u + 1u];
     let uv = vec2<f32>(verts[ix.x * 2u].w, a0.w) * w0 + vec2<f32>(verts[ix.y * 2u].w, a1.w) * u + vec2<f32>(verts[ix.z * 2u].w, a2.w) * v;
     let tw = a0.xyz * w0 + a1.xyz * u + a2.xyz * v;
 
-    let base_t = textureLoad(t_base, texel(layer, 0u, uv, 0, 0), layer, 0);
-    let orm = textureLoad(t_orm, texel(layer, 1u, uv, 0, 0), layer, 0);
-    let nrm_t = textureLoad(t_normal, texel(layer, 2u, uv, 0, 0), layer, 0);
-    let hgt = textureLoad(t_height, texel(layer, 3u, uv, 0, 0), layer, 0);
-    let emi = textureLoad(t_emissive, texel(layer, 4u, uv, 0, 0), layer, 0);
-    let lobes = textureLoad(t_lobes, texel(layer, 5u, uv, 0, 0), layer, 0);
-    let sheen_t = textureLoad(t_sheen, texel(layer, 6u, uv, 0, 0), layer, 0);
-    let extra = textureLoad(t_extra, texel(layer, 7u, uv, 0, 0), layer, 0);
+    let base_t = textureLoad(t_base, texel(layer, 0u, uv, 0, 0, i32(textureDimensions(t_base).y)), layer, 0);
+    let orm = textureLoad(t_orm, texel(layer, 1u, uv, 0, 0, i32(textureDimensions(t_orm).y)), layer, 0);
+    let nrm_t = textureLoad(t_normal, texel(layer, 2u, uv, 0, 0, i32(textureDimensions(t_normal).y)), layer, 0);
+    let hgt = textureLoad(t_height, texel(layer, 3u, uv, 0, 0, i32(textureDimensions(t_height).y)), layer, 0);
+    let emi = textureLoad(t_emissive, texel(layer, 4u, uv, 0, 0, i32(textureDimensions(t_emissive).y)), layer, 0);
+    let lobes = textureLoad(t_lobes, texel(layer, 5u, uv, 0, 0, i32(textureDimensions(t_lobes).y)), layer, 0);
+    let sheen_t = textureLoad(t_sheen, texel(layer, 6u, uv, 0, 0, i32(textureDimensions(t_sheen).y)), layer, 0);
+    let extra = textureLoad(t_extra, texel(layer, 7u, uv, 0, 0, i32(textureDimensions(t_extra).y)), layer, 0);
 
     let info = P.sets[layer];
-    // A UV tile smaller than its atlas block: Extra alpha holds 32 × log2(1 / its share), as in mesh.wgsl.
-    let k = info.w * info.x / 16.0 * exp2(-extra.a * 255.0 / 32.0);
+
+    // Extra alpha stores 32 × log2(1 / UV tile scale)
+    let k = info.w * info.xy * vec2<f32>(1.0, P.height_y_factors[layer / 4u][layer % 4u]) / 16.0 * exp2(-extra.a * 255.0 / 32.0);
     var n_height = vec3<f32>(0.0, 0.0, 1.0);
-    if (k != 0.0) {
-        let hx = textureLoad(t_height, texel(layer, 3u, uv, 1, 0), layer, 0).r - textureLoad(t_height, texel(layer, 3u, uv, -1, 0), layer, 0).r;
-        let hy = textureLoad(t_height, texel(layer, 3u, uv, 0, 1), layer, 0).r - textureLoad(t_height, texel(layer, 3u, uv, 0, -1), layer, 0).r;
-        n_height = normalize_or(vec3<f32>(-hx * 0.5 * k, hy * 0.5 * k, 1.0), vec3<f32>(0.0, 0.0, 1.0));
+    if (info.w != 0.0) {
+        let slope = height_slope(layer, uv, ((u32(info.z) >> 8u) & 1u) == 1u);
+        n_height = normalize_or(vec3<f32>(-slope.x * k.x, slope.y * k.y, 1.0), vec3<f32>(0.0, 0.0, 1.0));
     }
-    // 8-bit normals centred on 128, so the flat normal (128, 128, 255) is exactly +z (with
-    // `× 2 − 1` it would lean 0.3°, shifting every reflection).
-    let detail = normalize_or((nrm_t.rgb * 255.0 - 128.0) / 127.0, vec3<f32>(0.0, 0.0, 1.0));
+
+    // The signed normal in half floats, as in mesh.wgsl (flat is exactly +z)
+    let detail = normalize_or(clamp(nrm_t.rgb, vec3<f32>(-1.0), vec3<f32>(1.0)), vec3<f32>(0.0, 0.0, 1.0));
     let n_ts = rnm(n_height, detail);
     let tt = normalize_or(tw - n_geo * dot(n_geo, tw), onb_t(n_geo));
     let b = cross(n_geo, tt) * tsign;
@@ -309,6 +339,7 @@ fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
     if (dot(n, -d) <= 0.0) {
         n = n_geo;
     }
+
     let angle = clamp(lobes.a, 0.0, 1.0) * PI;
     let turned = tt * cos(angle) + b * sin(angle);
     let tangent = normalize_or(turned - n * dot(n, turned), onb_t(n));
@@ -324,13 +355,15 @@ fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
         metallic = clamp(orm.b, 0.0, 1.0);
         let level = clamp(orm.a, 0.0, 1.0);
         diffuse = base * (1.0 - metallic);
-        f0 = mix(vec3<f32>(0.08 * level), base, metallic);
+        f0 = mix(vec3<f32>(P.lens.w * level), base, metallic);
     }
-    // The coat normal packs x and y as 128 + 127·n (flat: exactly 0); z is rebuilt.
+
+    // The coat normal packs x and y around 128 so flat stays exact
     let coat_base = select(geo, n_geo, dot(n_geo, -d) > 0.0);
     let cxy = (extra.xy * 255.0 - 128.0) / 127.0;
     let c = normalize_or(vec3<f32>(cxy, sqrt(max(1.0 - dot(cxy, cxy), 0.0))), vec3<f32>(0.0, 0.0, 1.0));
     let coat_turned = normalize_or(tt * c.x + b * c.y + coat_base * c.z, coat_base);
+
     var s: Surface;
     s.pos = o + d * hit.t;
     s.geo = geo;
@@ -338,15 +371,15 @@ fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
     s.tangent = tangent;
     s.diffuse = diffuse;
     s.f0 = f0;
-    s.roughness = clamp(orm.g, 0.045, 1.0);
+    s.roughness = clamp(orm.g, SPECULAR_ROUGHNESS_FLOOR, 1.0);
     s.emissive = emi.rgb;
     s.opacity = clamp(base_t.a, 0.0, 1.0);
     s.anisotropy = clamp(lobes.b, 0.0, 1.0);
     s.coat = clamp(lobes.r, 0.0, 1.0);
-    s.coat_roughness = max(clamp(lobes.g, 0.0, 1.0), 0.045);
+    s.coat_roughness = max(clamp(lobes.g, 0.0, 1.0), SPECULAR_ROUGHNESS_FLOOR);
     s.coat_n = select(coat_base, coat_turned, dot(coat_turned, -d) > 0.0);
     s.sheen = clamp(sheen_t.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * clamp(sheen_t.a, 0.0, 1.0);
-    s.sheen_roughness = max(clamp(nrm_t.a, 0.0, 1.0), 0.07);
+    s.sheen_roughness = max(clamp(nrm_t.a, 0.0, 1.0), SHEEN_ROUGHNESS_FLOOR);
     s.scatter = clamp(emi.a, 0.0, 1.0);
     s.transmission = clamp(extra.b, 0.0, 1.0) * (1.0 - metallic);
     s.base = clamp(base, vec3<f32>(0.0), vec3<f32>(1.0));

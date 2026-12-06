@@ -10,22 +10,33 @@
 struct Globals {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>, // background rays: a perspective camera even when the view is orthographic
-    eye: vec4<f32>,      // xyz eye position, w -
-    env: vec4<f32>,      // x rotation (radians), y max lod, z AO intensity, w -
+    eye: vec4<f32>,      // xyz eye position, w unused
+    env: vec4<f32>,      // rotation in radians, max LOD, AO strength, light a channel on neutral material
     sh: array<vec4<f32>, 9>,
-    mode: vec4<f32>,     // x view mode (0 material, 1 channel, 2 mesh map, 3 UV checker), y channel index, z height strength, w normal Y sign
+    mode: vec4<f32>,     // x view mode, y channel index, z UV view height strength, w normal Y sign
     bg: vec4<f32>,       // x environment opacity, y background blur lod, z UV view (1) or 3D (0), w wireframe opacity
     uv_xform: vec4<f32>, // UV view: scale xy, offset zw (clip space)
     light: vec4<f32>,    // xyz world direction to the key light (rotated with the environment), w intensity (0 = off)
     light_vp: mat4x4<f32>, // world -> shadow map clip space
-    shadow: vec4<f32>,   // x shadows on (1), y shadow map texel (uv), z normal offset (world units), w -
-    material: vec4<f32>, // x specular/glossiness shading (1), y parallax occlusion (1), z accumulation sample index, w IOR of transmission
-    scatter: vec4<f32>,  // xyz per-channel diffuse wrap at scattering weight 1 (0 = Lambert), w G-buffer holds the scattering light (1)
-    fwd: vec4<f32>,      // xyz camera view direction (unit), w -
-    disp: vec4<f32>,     // x displacement on (1), y world units per unit of height at strength 1, z vertex spacing in UV units, w -
-    refr: vec4<f32>,     // x screen-space refraction on (1), y lods of the scene behind, z refraction depth (world units), w -
+    shadow: vec4<f32>,   // x shadows on (1), y shadow map texel (uv), z normal offset (world units), w shadow opacity (0..1)
+    material: vec4<f32>, // specular workflow, parallax occlusion, sample index, transmission IOR
+    scatter: vec4<f32>,  // rgb diffuse wrap at full scatter (0 for Lambert), w write scattering light
+    fwd: vec4<f32>,      // xyz unit camera direction, w unused
+    disp: vec4<f32>,     // displacement enabled, world units per height, UV vertex spacing, mix UV normals
+    refr: vec4<f32>,     // screen refraction enabled, background LOD count, world depth, dielectric F0 scale
     highlight: vec4<f32>, // rgb highlighted set's edge color in the scene (before exposure and tone mapping), a opacity
-    highlight_shift: vec4<f32>, // xy sideways shift of each highlight line copy (clip units), zw -
+    highlight_shift: vec4<f32>, // xy clip-space shift per highlight copy, zw unused
+    set_hover: vec4<f32>, // rgb hovered set's scene color, a opacity
+    bake_high: vec4<f32>, // rgb high poly color, a unused
+    bake_matching_error: vec4<f32>, // rgb color where the bake's rays miss the high poly, a its strength (0 hidden)
+    bake_cage: vec4<f32>, // rgb cage surface color, a opacity
+    bake_cage_wire: vec4<f32>, // rgb cage wireframe color, a opacity
+    bake_missing_seam: vec4<f32>, // rgb color of hard edges without a UV seam, a opacity
+    bake_neutral_color: vec4<f32>, // rgb the neutral material's color, a its reflection samples this frame
+    bake_neutral: vec4<f32>, // x roughness, y metallic, z AO intensity of the neutral material, w on (1)
+    bake_bent_normal: vec4<f32>, // xy bent normal influence on diffuse and reflections, zw unused
+    uv_rotation: vec4<f32>, // xy cosine and sine of screen CCW turn, z aspect, w Sobel (1) or sharp (0)
+    height_slope: vec4<f32>, // xy slope factors (y scales by UV grid columns over rows), zw unused
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -61,18 +72,20 @@ struct VOut {
     @location(1) nrm: vec3<f32>,
     @location(2) tan: vec4<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) hover: u32,
 };
 
-// The vertex moved along its normal by the height channel (displacement).
+// The vertex moves along its normal by the height channel
 fn displaced(v: VIn) -> vec3<f32> {
     if (g.disp.x < 0.5) {
         return v.pos;
     }
-    return displace_by_height(v.pos, v.nrm, v.uv, t_height, samp, g.mode.z * g.disp.y, g.disp.z);
+
+    return displace_by_height(v.pos, v.nrm, v.uv, t_height, samp, set_height.strength * g.disp.y, g.disp.z);
 }
 
 @vertex
-fn vs_mesh(v: VIn) -> VOut {
+fn vs_mesh(v: VIn, @builtin(instance_index) instance_index: u32) -> VOut {
     var o: VOut;
     let p = displaced(v);
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
@@ -80,18 +93,32 @@ fn vs_mesh(v: VIn) -> VOut {
     o.nrm = v.nrm;
     o.tan = v.tan;
     o.uv = v.uv;
+    o.hover = instance_index;
     return o;
 }
 
 @vertex
 fn vs_uv(v: VIn) -> VOut {
+    return uv_vertex(v.uv, v.uv);
+}
+
+@vertex
+fn vs_uv_tiles(@location(0) vertex: vec4<f32>) -> VOut {
+    return uv_vertex(vertex.xy, vertex.zw);
+}
+
+fn uv_vertex(view: vec2<f32>, atlas: vec2<f32>) -> VOut {
     var o: VOut;
-    let p = vec2<f32>(v.uv.x * 2.0 - 1.0, 1.0 - v.uv.y * 2.0) * g.uv_xform.xy + g.uv_xform.zw;
+    let scaled = vec2<f32>(view.x * 2.0 - 1.0, 1.0 - view.y * 2.0) * g.uv_xform.xy;
+
+    // The rotation turns the square in pixels, not in clip space, so it stays square on a wide view
+    let aspect = g.uv_rotation.z;
+    let c = g.uv_rotation.x;
+    let s = g.uv_rotation.y;
+    let turned = vec2<f32>((c * scaled.x * aspect - s * scaled.y) / aspect, s * scaled.x * aspect + c * scaled.y);
+    let p = turned + g.uv_xform.zw;
     o.clip = vec4<f32>(p, 0.5, 1.0);
-    o.wpos = v.pos;
-    o.nrm = v.nrm;
-    o.tan = v.tan;
-    o.uv = v.uv;
+    o.uv = atlas;
     return o;
 }
 
@@ -249,8 +276,7 @@ fn rnm(base: vec3<f32>, detail: vec3<f32>) -> vec3<f32> {
     return normalize(t * dot(t, u) - u * t.z);
 }
 
-// Signed values packed in 8 bits: byte 128 decodes to exactly 0, so flat normals stay flat
-// (the CPU packing and both path tracers use the same rule).
+// Byte 128 decodes to zero so the coat normal in Extra stays flat
 fn snorm8(v: vec3<f32>) -> vec3<f32> {
     return clamp((v * 255.0 - 128.0) / 127.0, vec3<f32>(-1.0), vec3<f32>(1.0));
 }
@@ -302,24 +328,27 @@ fn tile_scale(uv: vec2<f32>) -> f32 {
 fn parallax_uv(uv: vec2<f32>, v_ts: vec3<f32>) -> vec2<f32> {
     let dx = dpdx(uv);
     let dy = dpdy(uv);
-    // UV shift per unit of height along the ray (grazing angles capped).
-    let shift = vec2<f32>(v_ts.x, -v_ts.y) / max(v_ts.z, 0.15) * (g.mode.z / 16.0) * tile_scale(uv);
+
+    // Cap the UV shift per unit of height at grazing angles
+    let shift = vec2<f32>(v_ts.x, -v_ts.y) / max(v_ts.z, 0.15) * (set_height.strength / 16.0) * tile_scale(uv);
     var prev_z = 1.0;
     var prev_d = 1.0 - textureSampleGrad(t_height, samp, uv + shift, dx, dy).r;
-    // Heights at the top of the range already hide the ray at entry.
+
+    // Heights at the top of the range already hide the ray at entry
     var found = prev_d <= 0.0;
     var hit = select(-1.0, 1.0, found);
     for (var k = 1; k <= PARALLAX_STEPS; k++) {
         let z = 1.0 - 2.0 * f32(k) / f32(PARALLAX_STEPS);
         let d = z - textureSampleGrad(t_height, samp, uv + shift * z, dx, dy).r;
         if (!found && d <= 0.0) {
-            // Linear refinement between the last step above and the first below the surface.
+            // Refine the crossing between the samples on either side of the surface
             hit = mix(prev_z, z, prev_d / max(prev_d - d, 1e-5));
             found = true;
         }
         prev_z = z;
         prev_d = d;
     }
+
     return uv + shift * hit;
 }
 
@@ -335,16 +364,26 @@ fn unlit(c: vec4<f32>) -> Shaded {
 
 fn mesh_color(i: VOut, front: bool) -> vec4<f32> {
     let o = shade_mesh(i, front);
+
+    // The subsurface pass restores the scattering light after blurring
     if (g.scatter.w > 0.5) {
-        // The subsurface blur pass adds the scattering light back, blurred (fx.wgsl).
         return o.color - vec4<f32>(o.sss, 0.0);
     }
+
     return o.color;
 }
 
+const HOVERED_SET_INSTANCE: u32 = 1u;
+
 @fragment
 fn fs_mesh(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return mesh_color(i, front);
+    let color = mesh_color(i, front);
+
+    if (i.hover == HOVERED_SET_INSTANCE) {
+        return vec4<f32>(mix(color.rgb, g.set_hover.rgb * color.a, g.set_hover.a), color.a);
+    }
+
+    return color;
 }
 
 // The scene behind transmissive surfaces: everything but them (what they refract).
@@ -358,18 +397,72 @@ fn fs_opaque(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     return c;
 }
 
-// The depth of field / subsurface G-buffer: rgb the scattering diffuse light (when the blur is
-// on), a the view depth (the clear value 0 marks the background).
+// G-buffer RGB holds scattering light and alpha holds view depth
+// Zero depth marks the background
+// Negative depth marks the hovered set when subsurface blur is active
 @fragment
 fn fs_gbuf(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let z = max(dot(i.wpos - g.eye.xyz, g.fwd.xyz), 1e-4);
+    var z = max(dot(i.wpos - g.eye.xyz, g.fwd.xyz), 1e-4);
     var sss = vec3<f32>(0.0);
+
     if (g.scatter.w > 0.5) {
         sss = shade_mesh(i, front).sss;
+        if (i.hover == HOVERED_SET_INSTANCE) {
+            z = -z;
+        }
     } else if (textureSample(t_base, samp, i.uv).a < hash12(i.clip.xy)) {
         discard;
     }
+
     return vec4<f32>(sss, z);
+}
+
+// Roughness floors keep specular lobes finite
+const SPECULAR_ROUGHNESS_FLOOR: f32 = 0.045;
+const SHEEN_ROUGHNESS_FLOOR: f32 = 0.07;
+
+// Lower bounds prevent degenerate lobes and normalization divisions
+const GRAZING_COSINE_FLOOR: f32 = 1e-4;
+const ANISOTROPIC_ALPHA_FLOOR: f32 = 0.002;
+const TANGENT_LENGTH_SQUARED_FLOOR: f32 = 1e-8;
+const REFRACTION_LENGTH_SQUARED_FLOOR: f32 = 1e-6;
+const PROJECTION_W_FLOOR: f32 = 1e-6;
+
+// Ignore coat tilts below half a signed 8-bit step
+const COAT_TILT_THRESHOLD: f32 = 0.004;
+
+// Tune the anisotropic reflection bend and geometric horizon fade
+const ANISOTROPY_BEND_GAIN: f32 = 5.0;
+const HORIZON_FADE_STRENGTH: f32 = 1.3;
+
+const UV_CHECKER_CELLS: f32 = 32.0;
+const UV_CHECKER_FINE_CELLS: f32 = 256.0;
+
+// Match VIEW_MODE_UV_NEUTRAL in the viewport
+const VIEW_MODE_UV_NEUTRAL: i32 = 5;
+const UV_NEUTRAL_GREY: f32 = 0.5;
+
+// Offset alpha dithering between accumulated frames
+const DITHER_FRAME_STEP: vec2<f32> = vec2<f32>(17.0, 59.0);
+
+// Lit single-channel views keep the legacy specular level multiplier
+const LEGACY_DIELECTRIC_F0_SCALE: f32 = 0.08;
+
+// Match the axial and Sobel kernels in HeightToNormalMethod::slope
+fn height_slope(uv: vec2<f32>, ts: vec2<f32>, use_sobel: bool) -> vec2<f32> {
+    let r = textureSample(t_height, samp, uv + vec2<f32>(ts.x, 0.0)).r;
+    let l = textureSample(t_height, samp, uv - vec2<f32>(ts.x, 0.0)).r;
+    let d = textureSample(t_height, samp, uv + vec2<f32>(0.0, ts.y)).r;
+    let u = textureSample(t_height, samp, uv - vec2<f32>(0.0, ts.y)).r;
+
+    let ru = textureSample(t_height, samp, uv + vec2<f32>(ts.x, -ts.y)).r;
+    let rd = textureSample(t_height, samp, uv + ts).r;
+    let lu = textureSample(t_height, samp, uv - ts).r;
+    let ld = textureSample(t_height, samp, uv + vec2<f32>(-ts.x, ts.y)).r;
+
+    let sharp = vec2<f32>(r - l, d - u) * 0.5;
+    let sobel = vec2<f32>(ru + 2.0 * r + rd - lu - 2.0 * l - ld, ld + 2.0 * d + rd - lu - 2.0 * u - ru) / 8.0;
+    return select(sharp, sobel, use_sobel);
 }
 
 fn shade_mesh(i: VOut, front: bool) -> Shaded {
@@ -377,6 +470,7 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
     if (!front) {
         n_geo = -n_geo;
     }
+
     let t = normalize(i.tan.xyz - n_geo * dot(n_geo, i.tan.xyz));
     let b = cross(n_geo, t) * i.tan.w;
     let v = normalize(g.eye.xyz - i.wpos);
@@ -384,40 +478,58 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
     if (g.material.y > 0.5) {
         uv = parallax_uv(uv, vec3<f32>(dot(v, t), dot(v, b), dot(v, n_geo)));
     }
-    let base_s = textureSample(t_base, samp, uv);
-    let orm = textureSample(t_orm, samp, uv);
+
+    // A lit single-channel view puts the channel on a plain lit material: the other channels' lobes are left out
+    let solo_lit = g.env.w > 0.5 && i32(g.mode.x + 0.5) == 1;
+    var base_s = textureSample(t_base, samp, uv);
+    var orm = textureSample(t_orm, samp, uv);
     let nrm_t = textureSample(t_nrm, samp, uv);
     let nrm_s = nrm_t.xyz;
-    let emis_t = textureSample(t_emis, samp, uv);
+    var emis_t = textureSample(t_emis, samp, uv);
+    var lobes = textureSample(t_lobes, samp, uv);
+    var sheen_t = textureSample(t_sheen, samp, uv);
+    var extra = textureSample(t_extra, samp, uv);
+    if (solo_lit) {
+        // Base color shows itself; metallic and roughness show as a grey base color; normal and height show on neutral grey
+        var shown = vec3<f32>(0.5);
+        switch i32(g.mode.y + 0.5) {
+            case 0: { shown = base_s.rgb; }
+            case 1: { shown = vec3<f32>(orm.b); }
+            case 2: { shown = vec3<f32>(orm.g); }
+            default: {}
+        }
+        base_s = vec4<f32>(shown, base_s.a);
+        orm = vec4<f32>(1.0, 0.5, 0.0, 0.5);
+        emis_t = vec4<f32>(0.0);
+        lobes = vec4<f32>(0.0);
+        sheen_t = vec4<f32>(0.0);
+        extra = vec4<f32>(0.0);
+    }
     let emis = emis_t.rgb;
-    let lobes = textureSample(t_lobes, samp, uv);
-    let sheen_t = textureSample(t_sheen, samp, uv);
-    let extra = textureSample(t_extra, samp, uv);
     let aux = textureSample(t_aux, samp, uv);
     let dims = vec2<f32>(textureDimensions(t_height));
     let ts = 1.0 / dims;
     let hgt = textureSample(t_height, samp, uv);
     let hc = hgt.r;
-    let hl = textureSample(t_height, samp, uv - vec2<f32>(ts.x, 0.0)).r;
-    let hr = textureSample(t_height, samp, uv + vec2<f32>(ts.x, 0.0)).r;
-    let hu = textureSample(t_height, samp, uv - vec2<f32>(0.0, ts.y)).r;
-    let hd = textureSample(t_height, samp, uv + vec2<f32>(0.0, ts.y)).r;
 
-    // Tangent-space normal: height gradient (+Y = up the image) combined with the normal channel.
-    // Same slope rule as texture export: strength 1 tilts 45° for a height change of 1 over 1/16 of the width.
-    let k = g.mode.z * dims.x / 16.0 * tile_scale(uv);
-    let n_height = normalize(vec3<f32>(-(hr - hl) * 0.5 * k, (hd - hu) * 0.5 * k, 1.0));
-    var n_detail = snorm8(nrm_s);
+    // Match export's 45° slope for unit height across 1/16 of a block
+    let k = set_height.strength * set_height.in_normal * dims * vec2<f32>(1.0, set_height.y_factor) / 16.0 * tile_scale(uv);
+    let slope = height_slope(uv, ts, set_height.use_sobel > 0.5);
+    let n_height = normalize(vec3<f32>(-slope.x * k.x, slope.y * k.y, 1.0));
+
+    // The Normal texture holds the signed normal in half floats (flat is exactly +z)
+    var n_detail = clamp(nrm_s, vec3<f32>(-1.0), vec3<f32>(1.0));
     n_detail.y *= g.mode.w;
     let n_ts = rnm(n_height, normalize(n_detail));
     let n = normalize(t * n_ts.x + b * n_ts.y + n_geo * n_ts.z);
 
     let mode = i32(g.mode.x + 0.5);
-    if (mode == 1) {
+    if (mode == 1 && !solo_lit) {
         let ch = i32(g.mode.y + 0.5);
         if (ch >= 11) {
             return unlit(lobe_view(ch, lobes, sheen_t, nrm_t.a, emis_t.a, extra));
         }
+
         switch ch {
             case 0: { return unlit(data_out(base_s.rgb)); }
             case 1: { return unlit(data_out(vec3<f32>(orm.b))); }
@@ -432,13 +544,20 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
             default: { return unlit(raw_out(vec3<f32>(orm.a))); }
         }
     }
+
     if (mode == 2) {
         return unlit(raw_out(aux.rgb));
     }
+
+    if (mode == 4) {
+        // The normal the shading uses (mesh, height slope and normal channel), as a world-space normal
+        return unlit(raw_out(n * 0.5 + 0.5));
+    }
+
     if (mode == 3) {
-        let c = floor(uv * 32.0);
+        let c = floor(uv * UV_CHECKER_CELLS);
         let chk = (c.x + c.y) - 2.0 * floor((c.x + c.y) * 0.5);
-        let fine = floor(uv * 256.0);
+        let fine = floor(uv * UV_CHECKER_FINE_CELLS);
         let f2 = (fine.x + fine.y) - 2.0 * floor((fine.x + fine.y) * 0.5);
         let col = mix(vec3<f32>(0.85, 0.85, 0.85), vec3<f32>(0.18, 0.2, 0.24), chk) * (0.92 + 0.08 * f2);
         let tint = vec3<f32>(fract(uv.x), fract(uv.y), 0.5) * 0.25;
@@ -446,56 +565,65 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
         return unlit(data_out((col + tint) * diff));
     }
 
-    // Opacity: dithered alpha test (a new pattern per accumulated frame, so it averages out).
-    if (base_s.a < hash12(i.clip.xy + g.material.z * vec2<f32>(17.0, 59.0))) {
+    if (g.bake_neutral.w > 0.5) {
+        return Shaded(neutral_color(n, n_geo, t, b, v, i.wpos, orm.r, aux.rgb), vec3<f32>(0.0));
+    }
+
+    // Change the alpha dither each frame so accumulation smooths it
+    if (base_s.a < hash12(i.clip.xy + g.material.z * DITHER_FRAME_STEP)) {
         discard;
     }
 
     let albedo = base_s.rgb;
     let ao = mix(1.0, orm.r, g.env.z);
-    let rough = clamp(orm.g, 0.045, 1.0);
+    let rough = clamp(orm.g, SPECULAR_ROUGHNESS_FLOOR, 1.0);
     let metal = orm.b;
-    let nov = clamp(abs(dot(n, v)), 1e-4, 1.0);
-    var f0 = mix(vec3<f32>(0.08 * orm.a), albedo, metal);
+    let nov = clamp(abs(dot(n, v)), GRAZING_COSINE_FLOOR, 1.0);
+    let dielectric_f0_scale = select(g.refr.w, LEGACY_DIELECTRIC_F0_SCALE, solo_lit);
+    var f0 = mix(vec3<f32>(dielectric_f0_scale * orm.a), albedo, metal);
     var diffuse_col = albedo * (1.0 - metal);
-    if (g.material.x > 0.5) {
-        // Specular/glossiness: the Specular color is F0 and base color the diffuse color, with
-        // the energy the specular takes removed (roughness already is 1 - glossiness).
+    if (g.material.x > 0.5 && !solo_lit) {
+        // Specular color gives F0 (a solo-lit channel view keeps its neutral material); remove its energy from diffuse
         f0 = hgt.gba;
         diffuse_col = albedo * (1.0 - max(f0.r, max(f0.g, f0.b)));
     }
-    // Transmission: that part of the dielectric base refracts instead of reflecting diffusely.
+
+    // Transmission removes energy from the dielectric diffuse base
     let trans = extra.b * (1.0 - metal);
     diffuse_col *= 1.0 - trans;
 
-    // The extra lobes; their defaults (weights 0) leave the base shading as it is.
+    // Zero lobe weights preserve the base shading
     let coat_w = lobes.r;
-    let coat_rough = clamp(lobes.g, 0.045, 1.0);
+    let coat_rough = clamp(lobes.g, SPECULAR_ROUGHNESS_FLOOR, 1.0);
     let aniso = lobes.b;
     let sheen_col = sheen_t.rgb * sheen_t.a;
     let sheen_max = max3(sheen_col);
-    let sheen_rough = clamp(nrm_t.a, 0.07, 1.0);
-    // Subsurface scattering: wrapped diffuse, wider for the channels the scatter color carries further.
+    let sheen_rough = clamp(nrm_t.a, SHEEN_ROUGHNESS_FLOOR, 1.0);
+
+    // Scatter color controls each channel's diffuse wrap
     let wrap = emis_t.a * g.scatter.xyz;
-    // Anisotropy: GGX roughness stretched along the mesh tangent turned by the angle (0..1 → 0..π).
+
+    // Stretch GGX along the tangent rotated by 0..π
     let a = rough * rough;
-    let at = max(a * (1.0 + aniso), 0.002);
-    let ab = max(a * (1.0 - aniso), 0.002);
+    let at = max(a * (1.0 + aniso), ANISOTROPIC_ALPHA_FLOOR);
+    let ab = max(a * (1.0 - aniso), ANISOTROPIC_ALPHA_FLOOR);
     let ang = lobes.a * PI;
     let ta0 = t * cos(ang) + b * sin(ang);
     let ta1 = ta0 - n * dot(n, ta0);
-    let ta = ta1 * inverseSqrt(max(dot(ta1, ta1), 1e-8));
+    let ta = ta1 * inverseSqrt(max(dot(ta1, ta1), TANGENT_LENGTH_SQUARED_FLOOR));
     let ba = cross(n, ta);
-    // The clear coat follows the mesh normal (not the normal and height channels), turned by the
-    // coat normal channel where it is painted (the flat default keeps the mesh normal exactly).
+
+    // Coat normals perturb the geometric normal independently of base detail
     var n_c = n_geo;
     let cn = coat_normal_ts(extra);
-    if (coat_w > 0.0 && max(abs(cn.x), abs(cn.y)) > 0.004) {
+    if (coat_w > 0.0 && max(abs(cn.x), abs(cn.y)) > COAT_TILT_THRESHOLD) {
         n_c = normalize(t * cn.x + b * cn.y + n_geo * cn.z);
     }
-    let nov_c = clamp(abs(dot(n_c, v)), 1e-4, 1.0);
+
+    let nov_c = clamp(abs(dot(n_c, v)), GRAZING_COSINE_FLOOR, 1.0);
     let coat_t = 1.0 - coat_w * schlick(0.04, nov_c);
-    // What reaches the layers below: the coat's transmission and the sheen albedo scaling.
+
+    // Coat transmission and sheen albedo limit energy reaching the base
     var base_scale = coat_t;
     var sheen_e = 0.0;
     if (sheen_max > 0.0) {
@@ -506,37 +634,39 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
     let diffuse = sh_irradiance(n, wrap) * diffuse_col * ao;
     var r = reflect(-v, n);
     if (aniso > 0.0) {
-        // Bent reflection vector: the standard real-time approximation of anisotropic IBL.
+        // Bend the reflection to approximate anisotropic IBL
         let bent = cross(cross(ba, v), ba);
-        r = reflect(-v, normalize(mix(n, bent, aniso * clamp(5.0 * rough, 0.0, 1.0))));
+        r = reflect(-v, normalize(mix(n, bent, aniso * clamp(ANISOTROPY_BEND_GAIN * rough, 0.0, 1.0))));
     }
+
     let pre = textureSampleLevel(env_tex, env_samp, env_uv(r), rough * g.env.y).rgb;
-    // Horizon fading: reflections that point below the geometric surface are dimmed.
-    let horizon = clamp(1.0 + 1.3 * dot(r, n_geo), 0.0, 1.0);
+
+    // Fade reflections below the geometric surface
+    let horizon = clamp(1.0 + HORIZON_FADE_STRENGTH * dot(r, n_geo), 0.0, 1.0);
     let spec = pre * env_brdf(f0, rough, nov) * ao * horizon * horizon;
     var layers = vec3<f32>(0.0);
     if (sheen_max > 0.0) {
         let pre_s = textureSampleLevel(env_tex, env_samp, env_uv(reflect(-v, n)), sheen_rough * g.env.y).rgb;
         layers += pre_s * sheen_col * (sheen_e * ao * coat_t);
     }
+
     if (coat_w > 0.0) {
         let pre_c = textureSampleLevel(env_tex, env_samp, env_uv(reflect(-v, n_c)), coat_rough * g.env.y).rgb;
         layers += pre_c * env_brdf(vec3<f32>(0.04), coat_rough, nov_c) * (coat_w * ao);
     }
 
     if (trans > 0.0) {
-        // shortcut: one refraction interface (no exit); the path tracer refracts through the
-        // whole mesh.
+        // Approximate one refraction interface; the path tracer also handles the exit
         var td = refract(-v, n, 1.0 / max(g.material.w, 1.0));
-        if (dot(td, td) < 1e-6) {
+        if (dot(td, td) < REFRACTION_LENGTH_SQUARED_FLOOR) {
             td = reflect(-v, n);
         }
+
         var behind = textureSampleLevel(env_tex, env_samp, env_uv(td), rough * g.env.y).rgb;
         if (g.refr.x > 0.5) {
-            // Screen-space refraction: the opaque scene where the refracted ray lands on screen,
-            // over the environment where that shows nothing (or the ray leaves the view).
+            // Composite the refracted screen sample over the environment fallback
             let p = g.view_proj * vec4<f32>(i.wpos + td * g.refr.z, 1.0);
-            let s = p.xy / max(p.w, 1e-6);
+            let s = p.xy / max(p.w, PROJECTION_W_FLOOR);
             let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
             if (p.w > 0.0 && all(suv >= vec2<f32>(0.0)) && all(suv <= vec2<f32>(1.0))) {
                 let lod = g.refr.y * rough * clamp(g.material.w * 2.0 - 2.0, 0.0, 1.0);
@@ -562,8 +692,10 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
         } else {
             dv = ggx_dv(a, nov, nol, noh);
         }
+
         let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - voh, 5.0);
-        // Energy-conserving wrapped Lambert (plain Lambert where nothing scatters).
+
+        // Normalize wrapped Lambert to conserve energy
         let diff_nol = max((nol_raw + wrap) / ((1.0 + wrap) * (1.0 + wrap)), vec3<f32>(0.0));
         direct_diffuse = (vec3<f32>(1.0) - f) * diffuse_col / PI * diff_nol * (g.light.w * base_scale);
         direct = ((vec3<f32>(1.0) - f) * diffuse_col / PI * diff_nol + dv * f * nol) * (g.light.w * base_scale);
@@ -571,12 +703,14 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
             let sa = sheen_rough * sheen_rough;
             direct += sheen_col * (d_charlie(sa, noh) * sheen_vis(nov, nol, sa) * nol * g.light.w * coat_t);
         }
+
         if (coat_w > 0.0) {
             let nol_c = max(dot(n_c, l), 0.0);
             direct += vec3<f32>(ggx_dv(coat_rough * coat_rough, nov_c, nol_c, max(dot(n_c, h), 0.0)) * schlick(0.04, voh) * coat_w * nol_c * g.light.w);
         }
+
         if (g.shadow.x > 0.5 && nol > 0.0) {
-            let sh = shadow_factor(i.wpos, n_geo);
+            let sh = mix(1.0, shadow_factor(i.wpos, n_geo), g.shadow.w);
             direct *= sh;
             direct_diffuse *= sh;
         }
@@ -585,7 +719,7 @@ fn shade_mesh(i: VOut, front: bool) -> Shaded {
     return Shaded(vec4<f32>((diffuse + spec) * base_scale + layers + direct + emis, 1.0), (diffuse * base_scale + direct_diffuse) * emis_t.a);
 }
 
-// The 2D UV view: unlit material color (or the selected debug channel) over the UV layout.
+// The 2D UV view shows unlit color or a debug channel over the UV layout
 @fragment
 fn fs_uv(i: VOut) -> @location(0) vec4<f32> {
     let base_s = textureSample(t_base, samp, i.uv);
@@ -598,10 +732,11 @@ fn fs_uv(i: VOut) -> @location(0) vec4<f32> {
             let sheen = textureSample(t_sheen, samp, i.uv);
             return lobe_view(ch, lobes, sheen, textureSample(t_nrm, samp, i.uv).a, textureSample(t_emis, samp, i.uv).a, textureSample(t_extra, samp, i.uv));
         }
+
         switch ch {
             case 1: { return data_out(vec3<f32>(orm.b)); }
             case 2: { return data_out(vec3<f32>(orm.g)); }
-            case 3: { return raw_out(textureSample(t_nrm, samp, i.uv).rgb); }
+            case 3: { return raw_out(textureSample(t_nrm, samp, i.uv).rgb * 0.5 + 0.5); }
             case 4: { return raw_out(vec3<f32>(textureSample(t_height, samp, i.uv).r * 0.5 + 0.5)); }
             case 5: { return data_out(textureSample(t_emis, samp, i.uv).rgb); }
             case 6: { return raw_out(vec3<f32>(base_s.a)); }
@@ -612,15 +747,35 @@ fn fs_uv(i: VOut) -> @location(0) vec4<f32> {
             default: { return data_out(base_s.rgb); }
         }
     }
+
     if (mode == 2) {
         return raw_out(textureSample(t_aux, samp, i.uv).rgb);
     }
+
+    if (mode == 4) {
+        // The tangent-space normal the shading uses: the height slope turned by the normal channel
+        let dims = vec2<f32>(textureDimensions(t_height));
+        let ts = 1.0 / dims;
+        let k = g.mode.z * g.disp.w * dims * g.height_slope.xy / 16.0 * tile_scale(i.uv);
+        let slope = height_slope(i.uv, ts, g.uv_rotation.w > 0.5);
+        let n_height = normalize(vec3<f32>(-slope.x * k.x, slope.y * k.y, 1.0));
+
+        var n_detail = clamp(textureSample(t_nrm, samp, i.uv).rgb, vec3<f32>(-1.0), vec3<f32>(1.0));
+        n_detail.y *= g.mode.w;
+        return raw_out(rnm(n_height, normalize(n_detail)) * 0.5 + 0.5);
+    }
+
+    if (mode == VIEW_MODE_UV_NEUTRAL) {
+        return data_out(vec3<f32>(UV_NEUTRAL_GREY));
+    }
+
     if (mode == 3) {
-        let c = floor(i.uv * 32.0);
+        let c = floor(i.uv * UV_CHECKER_CELLS);
         let chk = (c.x + c.y) - 2.0 * floor((c.x + c.y) * 0.5);
         return data_out(mix(vec3<f32>(0.85), vec3<f32>(0.18, 0.2, 0.24), chk));
     }
-    // Lightly shade by the AO so the flat 2D material view still reads as a surface.
+
+    // Light AO shading keeps the flat 2D material view readable
     return data_out(base_s.rgb * mix(1.0, orm.r, 0.5));
 }
 
@@ -656,7 +811,7 @@ fn fs_bg(i: BgOut) -> @location(0) vec4<f32> {
 // UV wireframe in the 2D view.
 @fragment
 fn fs_wire(i: VOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.6, 0.6, 0.6, 0.16);
+    return vec4<f32>(0.9, 0.2, 0.2, g.bg.w);
 }
 
 // 3D wireframe over the shaded mesh: depth-tested, pulled slightly toward the camera so the
@@ -679,7 +834,7 @@ fn vs_wire3d(v: VIn) -> VOut {
 
 @fragment
 fn fs_wire3d(i: VOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.35, 0.35, 0.35, 0.45);
+    return vec4<f32>(0.35, 0.35, 0.35, g.bg.w);
 }
 
 // How far overlay quads move toward the eye, as a fraction of their distance (as the wireframe does)

@@ -27,7 +27,7 @@ pub enum Filesystem { Denied, TrustedLocal, Workspace(AuthorizedWorkspace) }
 pub struct AuthorizedWorkspace;
 pub fn workspace::authorize_command(id: &str, params: &Value) -> Result<(), AutomationError>;
 
-pub struct TexturecraftMcp;            // rmcp server: ::headless(Headless) | ::bridge(BridgeClient)
+pub struct TexturecraftMcp;            // rmcp server: ::headless(Headless) | ::live(LiveConfig) | ::bridge(BridgeClient)
 pub struct BridgeClient;               // client of `texturecraft --control <port>`
 pub mod rpc;                           // serve_lines (stdio), serve_tcp (loopback + token)
 pub mod security;                      // tokens, bounded line reads, connection limit

@@ -93,10 +93,12 @@ pub fn check(crates: &[Crate]) -> Vec<String> {
         if EXEMPT.contains(&c.name.as_str()) {
             continue;
         }
+
         let Some(from) = layer(&c.name) else {
             out.push(format!("{}: unknown workspace crate; register it in xtask/src/layers.rs TABLE", c.name));
             continue;
         };
+
         for d in c.deps.iter().filter(|d| d.name != c.name) {
             let kind = format!("{:?}", d.kind).to_lowercase();
             if d.workspace {

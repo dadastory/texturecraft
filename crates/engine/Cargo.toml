@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+chrono = { workspace = true }
+half = { workspace = true }
 texturecraft-core = { workspace = true }
 texturecraft-texel = { workspace = true }
 texturecraft-geom = { workspace = true }
@@ -17,11 +19,28 @@ texturecraft-paint = { workspace = true }
 texturecraft-bake = { workspace = true }
 texturecraft-formats = { workspace = true }
 rayon = { workspace = true }
-epaint_default_fonts = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
+log = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The built-in text fonts; the web build gets them from the app (`text_cmds::provide_built_in_fonts`).
+epaint_default_fonts = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
+sysinfo = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+processkit = { version = "3.3.4", default-features = false, features = ["limits"] }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
 
 [dev-dependencies]
+craft = { workspace = true, features = ["usd"] }
 image = { workspace = true }
 zip = { workspace = true }

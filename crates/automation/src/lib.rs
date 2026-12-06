@@ -11,12 +11,18 @@
 //! * [`rpc`]: the control channel's methods (plus `render`) over stdio or loopback TCP, used by
 //!   `texturecraft-cli serve`.
 //! * [`BridgeClient`]: the client side of the app's control channel.
+//! * [`agents`] and [`live`]: agents in the open window through the ArtCraft Launcher's switch;
+//!   plain `texturecraft-cli mcp` finds the window by itself.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod agents;
 pub mod bridge;
 pub mod budgets;
+pub mod desktop_prefs;
 pub mod headless;
+pub mod headless_flattener;
+pub mod live;
 pub mod render;
 pub mod rpc;
 pub mod security;
@@ -24,6 +30,7 @@ pub mod server;
 pub mod workspace;
 
 pub use bridge::BridgeClient;
+pub use desktop_prefs::DesktopPrefs;
 pub use headless::{Filesystem, Headless, RenderOptions};
 pub use server::{Backend, TexturecraftMcp};
 pub use workspace::AuthorizedWorkspace;

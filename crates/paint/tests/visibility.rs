@@ -71,16 +71,17 @@ fn perspective_depth_matches_ray_intersections() {
 }
 
 #[test]
-fn capped_buffers_keep_the_requested_viewport_aspect() {
+fn wide_buffers_keep_their_requested_size_and_aspect() {
     let positions = vec![Vec3::new(4.0, -1.0, 0.0), Vec3::new(7.0, -1.0, 0.0), Vec3::new(5.5, 1.0, 0.0)];
     let mesh = Mesh::from_parts(positions, None, vec![Vec2::ZERO; 3], vec![0, 1, 2], "m").unwrap();
     let camera = OrbitCamera { pitch: 0.0, ..Default::default() };
     let depth = EyeDepth::render_with_triangles(&mesh, &camera, 8192, 1024);
+    assert_eq!((depth.width, depth.height), (8192, 1024), "no side is capped");
     let point = camera.project(Vec3::new(5.5, 0.0, 0.0), 8.0).unwrap();
     let x = ((point.x * 0.5 + 0.5) * depth.width as f32) as usize;
     let y = ((0.5 - point.y * 0.5) * depth.height as f32) as usize;
 
-    assert_eq!(depth.triangle[y * depth.width as usize + x], 0, "the triangle stays under its viewport position after the buffer is capped");
+    assert_eq!(depth.triangle[y * depth.width as usize + x], 0, "the triangle stays under its viewport position");
 }
 
 #[test]

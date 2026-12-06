@@ -62,6 +62,7 @@ impl Chart {
         let q = Vec2::new(p.dot(self.t), p.dot(self.b));
         Vec2::new(q.x * self.rot.x - q.y * self.rot.y, q.x * self.rot.y + q.y * self.rot.x)
     }
+
     fn size(&self) -> Vec2 {
         (self.hi - self.lo).max(Vec2::ZERO)
     }
@@ -76,6 +77,7 @@ pub fn auto_unwrap(mesh: &mut Mesh, padding_texels: f32, resolution: u32) -> Res
     if all_triangles_degenerate(mesh) {
         return Err(GeomError::Invalid("every triangle of the mesh is degenerate".into()));
     }
+
     if mesh.normals.len() != mesh.positions.len() {
         mesh.compute_normals();
     }
@@ -117,6 +119,7 @@ pub fn auto_unwrap(mesh: &mut Mesh, padding_texels: f32, resolution: u32) -> Res
             if e.0 == e.1 {
                 continue;
             }
+
             let slot = edges.entry(e).or_insert((t as u32, u32::MAX, 0));
             if slot.2 == 1 {
                 slot.1 = t as u32;
@@ -135,6 +138,7 @@ pub fn auto_unwrap(mesh: &mut Mesh, padding_texels: f32, resolution: u32) -> Res
         if chart_of[seed] != u32::MAX {
             continue;
         }
+
         let id = charts.len() as u32;
         let sn = normal[seed].unwrap_or(Vec3::Z);
         let t = sn.any_orthonormal_vector();
@@ -261,6 +265,7 @@ fn pack(sizes: &[Vec2], mut res: f32, pad: f32) -> Result<(f32, f32, Vec<Vec2>)>
             if r.x > res {
                 return None;
             }
+
             if x + r.x > res {
                 y += shelf;
                 x = 0.0;
@@ -269,6 +274,7 @@ fn pack(sizes: &[Vec2], mut res: f32, pad: f32) -> Result<(f32, f32, Vec<Vec2>)>
             if y + r.y > res {
                 return None;
             }
+
             out[i] = Vec2::new(x, y);
             x += r.x;
             shelf = shelf.max(r.y);
@@ -285,6 +291,7 @@ fn pack(sizes: &[Vec2], mut res: f32, pad: f32) -> Result<(f32, f32, Vec<Vec2>)>
     if largest <= 0.0 {
         return Ok((0.0, res, place(0.0, res).unwrap_or_default()));
     }
+
     let (mut lo, mut hi) = (0.0f32, (res - 2.0 * pad).max(0.0) / largest);
     if place(hi, res).is_some() {
         lo = hi;
@@ -293,6 +300,7 @@ fn pack(sizes: &[Vec2], mut res: f32, pad: f32) -> Result<(f32, f32, Vec<Vec2>)>
         if hi - lo <= lo * 1e-4 {
             break;
         }
+
         let mid = 0.5 * (lo + hi);
         if place(mid, res).is_some() { lo = mid } else { hi = mid }
     }
@@ -306,9 +314,7 @@ impl Mesh {
         if !self.indices.len().is_multiple_of(3) || self.indices.iter().any(|i| *i as usize >= n) {
             return Err(GeomError::Invalid("mesh indices are out of range".into()));
         }
-        if self.triangle_count() > crate::MAX_TRIANGLES {
-            return Err(GeomError::Invalid(format!("mesh has more than {} triangles", crate::MAX_TRIANGLES)));
-        }
+
         Ok(())
     }
 }

@@ -55,6 +55,7 @@ impl Hemisphere {
             if direction.dot(geometric_normal) <= 0.0 {
                 continue;
             }
+
             let ray_origin = origin + direction * self.min_distance;
             let ray_length = (self.dmax - self.min_distance).max(0.0);
             let hit = if filtered {

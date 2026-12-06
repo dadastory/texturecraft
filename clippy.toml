@@ -2,3 +2,6 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+    { path = "wgpu::util::DeviceExt::create_buffer_init", reason = "panics when the device is lost; use texturecraft_render::BufferInit::buffer_init" },
+]

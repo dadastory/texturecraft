@@ -26,6 +26,7 @@ impl<'a> PreparedSkew<'a> {
         if amount <= 0.0 {
             return up;
         }
+
         let protection = match (self.hard.get(surface.tri as usize), mesh.tri(surface.tri as usize)) {
             (Some(edges), Some(corners)) => {
                 let nearest_edge_distance = (0..3)

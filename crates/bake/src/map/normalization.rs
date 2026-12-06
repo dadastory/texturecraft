@@ -14,12 +14,15 @@ pub(crate) fn normalize(
         if !matches!(map, BakedMap::Curvature | BakedMap::Height | BakedMap::Thickness) {
             continue;
         }
+
         if *map == BakedMap::Height && settings.maps.height.parameters.normalization == HeightNormalization::RelativeToRayDistances {
             continue;
         }
+
         if *map == BakedMap::Curvature && settings.maps.curvature.parameters.method != CurvatureMethod::Mesh {
             continue;
         }
+
         pixels.par_chunks_mut(width * tile_size.1).enumerate().for_each(|(tile_row, rows)| {
             let coverage = covered.get(tile_row * width * tile_size.1..).unwrap_or_default();
             for start_x in (0..width).step_by(tile_size.0) {
@@ -37,6 +40,7 @@ pub(crate) fn normalize(
                 if !minimum.is_finite() {
                     continue;
                 }
+
                 let (lower, upper, flat, raw) = match map {
                     BakedMap::Thickness => {
                         let parameters = settings.maps.thickness.parameters;
@@ -77,6 +81,7 @@ pub(crate) fn normalize(
                 if raw {
                     continue;
                 }
+
                 let range = upper - lower;
                 for (row_index, row) in rows.chunks_mut(width).enumerate() {
                     for (x, value) in row.iter_mut().enumerate().take(end_x).skip(start_x) {

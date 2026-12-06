@@ -1,11 +1,13 @@
 //! TextureCraft in the browser.
 //!
-//! Runs the same [`texturecraft_ui_egui::TextureCraftApp`] as the desktop app through eframe's web
+//! Runs the same `TextureCraftApp` as the desktop app through eframe's web
 //! runner (wgpu: WebGPU where available, WebGL2 otherwise). Build with `trunk build --release`
 //! from this directory (`packaging/web/package.sh` zips the result).
 //!
-//! Differences from the desktop app: no control server (browsers can't listen on sockets), and
-//! file I/O goes through `texturecraft_ui_egui::web_files` (file picker in, downloads out).
+//! Differences from the desktop app: no control server (browsers can't listen on sockets); the
+//! page's command API, `window.texturecraft`, takes the same control requests instead
+//! (`window.texturecraft.request(method, params)`). File I/O goes through
+//! `texturecraft_ui_egui::web_files` (file picker in, downloads out).
 //!
 //! URL query flag: `?webgl` forces the WebGL2 backend instead of WebGPU.
 
@@ -36,6 +38,7 @@ mod tests {
         assert!(hint.contains("failed to") && hint.contains("<a href=\"\">Reload</a>"), "{hint}");
         assert!(html.contains("animation: texturecraft-stalled"), "the hint appears after a delay");
         assert!(html.contains("id=\"texturecraft_canvas\"") && html.contains("data-cargo-profile=\"wasm-release\""));
+        assert!(html.contains("data-compression-algorithm=\"gzip\""), "release WASM uses Trunk's generated gzip loader");
         assert!(!html.contains("<script"), "trunk injects the generated loader; the page has no script of its own");
     }
 }

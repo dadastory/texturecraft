@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(
             "layer.pasteInstance",
-            "Paste as instance",
+            "Paste layer as instance",
             ["Layers"],
             None,
             "{} — an instance of the copied layer above the selection",
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set layer properties",
             [],
             None,
-            "{layer?, heightMask?: {enabled?, contrast?: 0..64, offset?: -1..1} | bool, geometryMask?: [part names] | null} — mask with height: m' = saturate(m + contrast·4m(1−m)·(height + offset)); geometry mask: the mesh parts (textureSet.parts) the layer shows on, null for all",
+            "{layer?, heightMask?: {enabled?, contrast?: 0..64, offset?: -1..1} | bool, geometryMask?: [part names] | null, collapsed?: bool} — mask with height: m' = saturate(m + contrast·4m(1−m)·(height + offset)); geometry mask: the mesh parts (textureSet.parts) the layer shows on, null for all; collapsed: fold or unfold a folder's rows in the Layers panel (a view state: no undo step, folders only)",
             has_layer,
             set
         ),
@@ -49,7 +49,7 @@ pub(crate) fn make_instance(s: &mut Session, source: LayerId, ts: usize) -> Resu
     let sel = s.selected.get(&ts).copied().filter(|l| s.doc.project.locate(*l).is_some_and(|(t, _, _)| t == ts));
     let inside = sel.and_then(|l| s.doc.project.layer(l).ok()).is_some_and(Layer::is_group);
     s.doc.project.insert_layer(ts, Layer::new(id, name, LayerKind::Instance { source: src_id }, &[]), sel, inside)?;
-    s.selected.insert(ts, id);
+    s.select_one(ts, id);
     if ts == s.ts() {
         s.target = StackTarget::Content;
     }
@@ -78,7 +78,7 @@ fn can_paste_instance(s: &Session) -> std::result::Result<(), String> {
 fn paste_instance(s: &mut Session, _: &Value) -> Result<Value> {
     let id = s.clipboard.as_ref().map(|(_, id)| *id).ok_or_else(|| EngineError::Other("the layer clipboard is empty".into()))?;
     let ts = s.ts();
-    let new = s.edit("Paste as instance", |s| make_instance(s, id, ts))?;
+    let new = s.edit("Paste layer as instance", |s| make_instance(s, id, ts))?;
     Ok(json!({ "layer": new.0 }))
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn detach(s: &mut Session, src: &Document, inst: LayerId) -> Result<L
     }
     s.doc.project.remove_layer(inst)?;
     if s.selected.get(&ts) == Some(&inst) {
-        s.selected.insert(ts, copy);
+        s.select_one(ts, copy);
     }
     Ok(copy)
 }
@@ -119,6 +119,7 @@ pub(crate) fn detach_orphans(s: &mut Session, before: &Document) -> Result<()> {
         if orphans.is_empty() {
             break;
         }
+
         for inst in orphans {
             detach(s, before, inst)?;
         }
@@ -152,6 +153,7 @@ pub(crate) fn toggle_part_at(s: &mut Session, screen: texturecraft_geom::glam::V
     if !parts.contains(&part) {
         return Err(bad(cmd, format!("mesh part `{part}` is not in the selected layer's texture set")));
     }
+
     let mut shown = s.doc.project.layers.get(&layer).and_then(|l| l.geometry_mask.clone()).unwrap_or_else(|| parts.clone());
     let on = !shown.contains(&part);
     if on {
@@ -191,13 +193,32 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(unknown) = names.iter().find(|n| !known.contains(n)) {
                 return Err(bad(cmd, format!("unknown mesh part `{unknown}` (parts: {})", known.join(", "))));
             }
+
             Some(Some(names))
         }
         Some(_) => return Err(bad(cmd, "`geometryMask` must be a list of part names or null")),
     };
-    if hm.is_none() && geometry.is_none() {
-        return Err(bad(cmd, "give `heightMask` or `geometryMask`"));
+    let collapsed = match p.get("collapsed") {
+        None => None,
+        Some(Value::Bool(fold)) => Some(*fold),
+        Some(_) => return Err(bad(cmd, "`collapsed` must be a bool")),
+    };
+    if hm.is_none() && geometry.is_none() && collapsed.is_none() {
+        return Err(bad(cmd, "give `heightMask`, `geometryMask` or `collapsed`"));
     }
+
+    // A folder's fold is view state kept in the document: written outside `Session::edit`, so a
+    // caret click leaves no undo step and does not mark the project modified
+    if let Some(fold) = collapsed {
+        match &mut s.doc.project.layer_mut(own)?.kind {
+            LayerKind::Group { collapsed, .. } => *collapsed = fold,
+            _ => return Err(bad(cmd, format!("layer {} is not a folder: only folders take `collapsed`", own.0))),
+        }
+        if hm.is_none() && geometry.is_none() {
+            return Ok(json!({ "layer": own.0, "collapsed": fold }));
+        }
+    }
+
     let out = s.edit("Layer properties", |s| {
         if let Some(g) = geometry {
             s.doc.project.layer_mut(own)?.geometry_mask = g;

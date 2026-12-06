@@ -1,5 +1,5 @@
 //! Built-in brush presets: how a brush strokes (shape, spacing, flow, hardness, jitters, path
-//! following, particles). Applying one keeps the brush's size, alignment, culling, symmetry and
+//! following). Applying one keeps the brush's size, alignment, culling, symmetry and
 //! lazy mouse, so a preset changes the stroke, not the setup.
 
 use crate::brush::{BrushAlpha, BrushSettings};
@@ -22,11 +22,12 @@ impl BrushPreset {
 }
 
 /// `brush` with the stroke of `from` (shape, flow, opacity, spacing, hardness, angle, path
-/// following, jitters and particles): what a preset sets.
+/// following, jitters and the alpha's parameters): what a preset sets.
 pub fn with_stroke_of(brush: &BrushSettings, from: &BrushSettings) -> BrushSettings {
     BrushSettings {
         flow: from.flow,
         opacity: from.opacity,
+        stamp_blending: from.stamp_blending,
         spacing: from.spacing,
         hardness: from.hardness,
         angle: from.angle,
@@ -38,7 +39,8 @@ pub fn with_stroke_of(brush: &BrushSettings, from: &BrushSettings) -> BrushSetti
         alpha: from.alpha,
         alpha_image: from.alpha_image.clone(),
         alpha_library: from.alpha_library.clone(),
-        particles: from.particles,
+        alpha_library_params: from.alpha_library_params.clone(),
+        alpha_params: from.alpha_params,
         ..brush.clone()
     }
     .sanitized()
@@ -59,7 +61,7 @@ fn library(b: &mut BrushSettings, id: &str) {
 }
 
 /// Every built-in preset, in shelf order.
-pub const PRESETS: [BrushPreset; 18] = [
+pub const PRESETS: [BrushPreset; 17] = [
     BrushPreset { id: "basic_hard", label: "Basic hard", category: BASIC, recipe: |b| b.hardness = 0.95 },
     BrushPreset { id: "basic_soft", label: "Basic soft", category: BASIC, recipe: |b| (b.hardness, b.flow) = (0.0, 0.6) },
     BrushPreset { id: "airbrush", label: "Airbrush", category: BASIC, recipe: |b| (b.hardness, b.flow, b.spacing) = (0.0, 0.12, 0.04) },
@@ -129,15 +131,6 @@ pub const PRESETS: [BrushPreset; 18] = [
         },
     },
     BrushPreset {
-        id: "drips",
-        label: "Drips",
-        category: GRUNGE,
-        recipe: |b| {
-            (b.hardness, b.flow) = (0.7, 0.6);
-            b.particles.enabled = true;
-        },
-    },
-    BrushPreset {
         id: "stars",
         label: "Stars",
         category: DETAIL,
@@ -178,6 +171,15 @@ pub const PRESETS: [BrushPreset; 18] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alpha_params::AlphaParams;
+
+    #[test]
+    fn a_saved_brush_brings_its_alpha_parameters_and_a_built_in_preset_resets_them() {
+        let params = AlphaParams { size_x: 0.5, invert: true, ..AlphaParams::default() };
+        let saved = BrushSettings { alpha_params: params, ..BrushSettings::default() };
+        assert_eq!(with_stroke_of(&BrushSettings::default(), &saved).alpha_params, params);
+        assert_eq!(PRESETS[0].applied(&saved).alpha_params, AlphaParams::default());
+    }
 
     #[test]
     fn presets_are_unique_valid_and_keep_the_setup() {

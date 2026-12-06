@@ -31,9 +31,8 @@ release push. An org admin completes the following setup for this repo:
 
    Those twelve (`APPLE_*` and `KEYCHAIN_PASSWORD`, `AZURE_*`) are all a signed release needs;
    `GITHUB_TOKEN` is provided by Actions.
-4. Add the repo to the org's **Default runner group** (Settings → Actions → Runner groups). The
-   macOS job (`macos-15-xlarge`) and the FreeBSD job (`github-ubuntu-16core`) run on larger runners,
-   which only serve repos in that group; outside it they wait for a runner forever, with no error.
+4. Add the repo to the org's **Default runner group** (Settings → Actions → Runner groups) for the
+   larger macOS runner (`macos-15-xlarge`). The FreeBSD release job runs a FreeBSD 15.1 VM on `ubuntu-latest`. Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer, not 14.x.
 
 ### 2. Set the version
 
@@ -105,19 +104,22 @@ All file names are `texturecraft-<version>-<platform>-<arch>.<ext>`, written to 
 
 | Platform | Artifacts | Script |
 |---|---|---|
-| macOS universal (`macos-15-xlarge`) | `-macos-universal.dmg` (`TextureCraft.app`), `texturecraft-cli-<version>-macos-universal.zip` | `packaging/macos/package.sh`, `verify.sh` |
+| macOS, each architecture (`macos-15-xlarge`) | `-macos-<arch>.dmg` (`TextureCraft.app`), `texturecraft-cli-<version>-macos-<arch>.zip` | `packaging/macos/package.sh`, `verify.sh` |
 | Windows x64, x86, arm64 | `-windows-<arch>.msi`, `-windows-<arch>-portable.zip` | `packaging/windows/package.ps1` |
 | Linux x86_64, aarch64 (Ubuntu 22.04, glibc 2.35) | `.AppImage` + `.AppImage.zsync`, `.deb`, `.rpm`, `.tar.gz` | `packaging/linux/package.sh` |
 | Flatpak x86_64, aarch64 | `-linux-<arch>.flatpak`, repackaged from the Linux tarball | `packaging/linux/flatpak-bundle.sh` |
-| FreeBSD x86_64 (14.3 VM on `github-ubuntu-16core`) | `-freebsd-x86_64.tar.gz` | `packaging/freebsd/package.sh` |
+| FreeBSD 15.1+ x86_64 and aarch64 (aarch64 is cross-compiled in the x86_64 VM) | `-freebsd-<arch>.tar.gz` | `packaging/freebsd/package.sh` |
 | Web | `texturecraft-web-<version>.zip` (trunk, `wasm-release` profile; hosting notes in `packaging/web/README.md`) | `packaging/web/package.sh` |
+
+For macOS, `<arch>` is `aarch64` for Apple silicon, `x86_64` for Intel, or `universal` during the transition.
 
 Every desktop package ships both binaries, `texturecraft` and `texturecraft-cli` (on macOS the CLI
 is its own zip next to the DMG). Release builds embed the craft-fonts interface font (Inter) and CJK UI fonts
 (`CRAFT_FONTS_REF` in `release.yml`) and ship their `OFL-<family>.txt` licences with the other
-notices. The packaging
-scripts smoke-test `texturecraft-cli --version`, and the Linux job also runs the AppImage with
-`--version`, so both binaries must print their version and exit without opening a window.
+notices. The packaging scripts smoke-test `texturecraft-cli --version` where they can run the
+staged binary. The FreeBSD aarch64 release cross-build skips that check. The Linux job also runs
+the AppImage with `--version` as a non-blocking check. Both binaries must print their version and
+exit without opening a window.
 
 ## TextureCraft-specific values
 
@@ -155,6 +157,13 @@ entry and icons).
 Secrets live only in the `release` environment and are all optional: a missing one gives an
 unsigned artifact and a `::warning::`, never a failed build.
 
+The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
+which only ever fast-forwards to reviewed main commits, and the `release` environment must admit
+`nightly-signer` alongside `release` before the first dispatch. Everything that can reach it is the
+trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`, which
+`packaging/macos/import-cert.sh` sources with the Apple keys. Stable releases still come only from
+`refs/heads/release`.
+
 - macOS: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD` (import into a
   temporary keychain, `packaging/macos/import-cert.sh`), then `APPLE_ID`, `APPLE_PASSWORD`,
   `APPLE_TEAM_ID` for `notarytool` and stapling. Without them the app is ad-hoc signed.
@@ -173,7 +182,7 @@ artwork and keep `ATTRIBUTION.md` in step. See `assets/app-icon/README.md`.
 
 ## Local checks
 
-- `cargo xtask ci`: fmt, clippy, tests, `cargo xtask layers`, `cargo xtask wasm`.
+- `cargo xtask ci`: fmt, clippy, tests, `cargo xtask layers`, `cargo xtask wasm` (not run by `ci` on Windows; the other hosts cover it).
 - `bash packaging/linux/apprun-test.sh` and `bash packaging/freebsd/package.sh --dry-run` run
   anywhere with bash.
 - `packaging/macos/package.sh --arch aarch64` on a Mac builds an ad-hoc signed DMG.
@@ -182,3 +191,15 @@ artwork and keep `ATTRIBUTION.md` in step. See `assets/app-icon/README.md`.
   turns cargo's stderr into an error, so there build with cargo first and pass `-SkipBuild`.
 - `.github/workflows/packaging-lint.yml` runs actionlint, shellcheck, the PowerShell parser and
   the desktop/AppStream/Flatpak validators on every change to `packaging/` or the workflows.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/texturecraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

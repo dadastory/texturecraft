@@ -2,19 +2,25 @@
 //! Presets use `mask.smart.apply`, materials use [`materials::apply`], both read back from the compositor
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, atomic::AtomicBool};
 
 use serde_json::json;
-use texturecraft_core::{BakeResolution, BakedMap, Channel, CurvatureMethod, LayerId};
+use texturecraft_compose::{BakedMaps, ImageRes};
+use texturecraft_core::{
+    BakeResolution, BakedMap, BlendMode, Channel, CurvatureMethod, EffectKind, Generator, GeneratorKind, KindControls, LayerId, MaskBackground, Procedural,
+    ProceduralKind, Source,
+};
 use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::primitives;
 use texturecraft_texel::TILE;
 
+use crate::composite_device::{CompositeDevice, CompositeJob};
 pub use crate::mask_preview_pixel::MaskPreviewPixel;
 pub use crate::material_preview_pixel::MaterialPreviewPixel;
 use crate::orb_camera::OrbCamera;
 use crate::preview::Sample;
 use crate::session::Document;
-use crate::{EngineError, Result, Session, materials};
+use crate::{EngineError, Result, Session, materials, smart_masks};
 
 /// Bake resolution in texels; 256 loses the thin edge lines
 const TEXTURE_PX: u32 = 512;
@@ -48,6 +54,16 @@ pub struct OrbPreview {
     cameras: Vec<OrbCamera>,
 }
 
+/// `generator` with clouds in Grayscale Conversion's empty image slot: it grays the image it is given, and its picture would be black without one
+fn with_sample_image(mut generator: Generator) -> Generator {
+    if let Some(KindControls::Grayscale(grayscale)) = generator.controls.as_deref_mut()
+        && grayscale.source.is_none()
+    {
+        grayscale.source = Some(Source::Procedural { pattern: Procedural::new(ProceduralKind::Clouds), low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() });
+    }
+    generator
+}
+
 impl OrbPreview {
     /// Bake the orb once (previews of any size reuse it)
     pub fn new() -> Result<OrbPreview> {
@@ -78,9 +94,49 @@ impl OrbPreview {
         }
 
         crate::execute(&mut self.session, "mask.smart.apply", &json!({ "name": id, "layer": self.layer.0 })).ok()?;
-        // Previews need no undo history; retaining snapshots grows memory across presets
-        self.session.undo.clear();
 
+        // Discard preview undo snapshots between presets
+        self.session.undo.clear();
+        self.mask_pixels(size)
+    }
+
+    /// Row-major `size²` pixels of a mask holding one generator of `kind` at its defaults, None outside the shape (and for sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`])
+    pub fn generator(&mut self, kind: GeneratorKind, size: usize) -> Option<Vec<Option<MaskPreviewPixel>>> {
+        self.generator_of(with_sample_image(Generator::new(kind)), size)
+    }
+
+    /// [`Self::generator`] for `generator` as given (a Curvature generator with one detail size alone)
+    pub fn generator_of(&mut self, generator: Generator, size: usize) -> Option<Vec<Option<MaskPreviewPixel>>> {
+        if !valid_size(size) {
+            return None;
+        }
+
+        // Each generator goes on the bare shape, not over the previous mask
+        (self.session.doc, self.session.selected) = self.bare.clone();
+        let effects = vec![(EffectKind::Generator(generator), BlendMode::Normal)];
+        let mask = smart_masks::build_mask(&mut self.session.doc.project, MaskBackground::Black, effects);
+        self.session.doc.project.layer_mut(self.layer).ok()?.mask = Some(mask);
+        self.mask_pixels(size)
+    }
+
+    /// [`Self::generator_of`] with `images` (the images the generator reads, by name) loaded for this render only
+    pub fn generator_reading(&mut self, generator: Generator, images: &[(String, Arc<ImageRes>)], size: usize) -> Option<Vec<Option<MaskPreviewPixel>>> {
+        let replaced: Vec<_> = images.iter().map(|(name, image)| (name.clone(), self.session.images.insert(name.clone(), image.clone()))).collect();
+        let pixels = self.generator_of(generator, size);
+
+        // Restore in reverse so a name given twice ends as it began
+        for (name, previous) in replaced.into_iter().rev() {
+            match previous {
+                Some(previous) => self.session.images.insert(name, previous),
+                None => self.session.images.remove(&name),
+            };
+        }
+
+        pixels
+    }
+
+    /// Row-major `size²` pixels of the preview layer's current mask, with None outside the shape
+    fn mask_pixels(&mut self, size: usize) -> Option<Vec<Option<MaskPreviewPixel>>> {
         let camera = camera_for(&mut self.cameras, &self.session, size)?;
         let values = self.session.mask_at(self.layer, &camera.texels)?;
 
@@ -100,22 +156,41 @@ impl OrbPreview {
         Some(pixels)
     }
 
+    /// Composite the material previews on `device` (the GPU), or on the CPU with None
+    pub fn set_composite_device(&mut self, device: Option<Arc<dyn CompositeDevice>>) {
+        self.session.composite_device = device;
+    }
+
     /// Row-major `size²` pixels of built-in material `id`, with None outside the shape
-    /// Returns None for unknown materials or sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`]
-    pub fn material(&mut self, id: &str, size: usize) -> Option<Vec<Option<MaterialPreviewPixel>>> {
+    /// Returns None for unknown materials or sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`], and the
+    /// composite device's error when it reports one (the CPU does not composite it instead)
+    pub fn material(&mut self, id: &str, size: usize) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
+        self.material_with_cancel(id, size, None)
+    }
+
+    /// Render a smart material while its shelf is open.
+    pub fn material_with_cancel(
+        &mut self,
+        id: &str,
+        size: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
         if !valid_size(size) {
-            return None;
+            return Ok(None);
         }
 
         // Each material goes on the bare shape, not over the previous one
         (self.session.doc, self.session.selected) = self.bare.clone();
         let applied = materials::apply(&mut self.session, id);
+
         // Previews need no undo history; retaining snapshots grows memory across materials
         self.session.undo.clear();
-        applied.ok()?;
+        if applied.is_err() {
+            return Ok(None);
+        }
 
-        let camera = camera_for(&mut self.cameras, &self.session, size)?;
-        let values = material_at(&self.session, &camera.texels)?;
+        let Some(camera) = camera_for(&mut self.cameras, &self.session, size) else { return Ok(None) };
+        let Some(values) = material_at(&self.session, &camera.texels, cancel)? else { return Ok(None) };
 
         let sub_pixels = (SUPERSAMPLE * SUPERSAMPLE) as f32;
         let pixels = (0..size * size)
@@ -144,7 +219,7 @@ impl OrbPreview {
                 })
             })
             .collect();
-        Some(pixels)
+        Ok(Some(pixels))
     }
 }
 
@@ -163,12 +238,33 @@ fn pixel_hits(camera: &OrbCamera, size: usize, pixel: usize) -> impl Iterator<It
     })
 }
 
-/// The material values at `texels`, compositing only the tiles that hold them
-fn material_at(session: &Session, texels: &[(u32, u32)]) -> Option<Vec<Sample>> {
+/// The material values at `texels`: on the session's composite device unless it refuses the
+/// material, else on the CPU compositing only the tiles that hold them. The device's error is
+/// returned, not redone on the CPU.
+fn material_at(session: &Session, texels: &[(u32, u32)], cancel: Option<&AtomicBool>) -> std::result::Result<Option<Vec<Sample>>, String> {
+    if let Some(cache) = session.caches.get(SET) {
+        let empty = BakedMaps::default();
+        let job = CompositeJob {
+            project: &session.doc.project,
+            ts: SET,
+            pixels: &session.doc.pixels,
+            mesh: &session.mesh,
+            gbuf: &cache.gbuf,
+            baked: session.doc.baked.get(&SET).unwrap_or(&empty),
+            images: &session.images,
+            shift: 0,
+            padding: None,
+            cancel,
+        };
+        if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels.iter().copied())? {
+            return Ok(Some(samples));
+        }
+    }
+
     let tiles: BTreeSet<(u32, u32)> = texels.iter().map(|(x, y)| (x / TILE, y / TILE)).collect();
     let tiles: Vec<(u32, u32)> = tiles.into_iter().collect();
 
-    session.with_inputs(SET, |inputs| {
+    Ok(session.with_inputs(SET, |inputs| {
         let mut composite = texturecraft_compose::Composite::new(&MATERIAL_CHANNELS, TEXTURE_PX);
         texturecraft_compose::composite_tiles(inputs, &mut composite, &tiles);
 
@@ -180,7 +276,7 @@ fn material_at(session: &Session, texels: &[(u32, u32)]) -> Option<Vec<Sample>> 
             })
             .collect();
         Some(samples)
-    })
+    }))
 }
 
 /// Cache one camera per preview size, evicting the least recently used view
@@ -214,6 +310,24 @@ mod tests {
     }
 
     #[test]
+    fn a_render_reading_an_image_twice_leaves_the_orbs_own_images() {
+        let session = Session::new_project("Orb preview", primitives::cube(2.0), "builtin:cube", None, 128).unwrap();
+        let layer = session.doc.project.texture_set(SET).unwrap().stack[0];
+        let bare = (session.doc.clone(), session.selected.clone());
+        let mut preview = OrbPreview { session, layer, bare, cameras: Vec::new() };
+        let image = |value| Arc::new(ImageRes::new(1, 1, vec![[value; 4]], false));
+        let own = image(0.1);
+        preview.session.images.insert("shared.png".into(), own.clone());
+
+        let brought = image(0.9);
+        let images = [("shared.png".into(), brought.clone()), ("shared.png".into(), brought.clone()), ("added.png".into(), brought)];
+        preview.generator_reading(Generator::new(GeneratorKind::Dirt), &images, 0);
+
+        assert!(preview.session.images.get("shared.png").is_some_and(|kept| Arc::ptr_eq(kept, &own)), "the orb's own image is back");
+        assert!(!preview.session.images.contains_key("added.png"), "an image it lacked is gone again");
+    }
+
+    #[test]
     fn invalid_preview_sizes_are_rejected_before_changing_the_shape() {
         let session = Session::new_project("Orb preview", primitives::cube(2.0), "builtin:cube", None, 128).unwrap();
         let layer = session.doc.project.texture_set(SET).unwrap().stack[0];
@@ -222,7 +336,7 @@ mod tests {
         let stack_size = preview.session.doc.project.texture_set(SET).unwrap().stack.len();
         for size in [0, MAX_PREVIEW_SIZE_PX + 1, usize::MAX / 2 + 1, usize::MAX] {
             assert!(preview.mask("edges_sharp", size).is_none(), "size {size} should be rejected before rendering");
-            assert!(preview.material("steel_painted_worn", size).is_none(), "size {size} should be rejected before rendering");
+            assert!(preview.material("steel_painted_worn", size).unwrap().is_none(), "size {size} should be rejected before rendering");
             assert!(preview.cameras.is_empty(), "invalid sizes must not allocate a camera");
             assert!(preview.session.doc.project.layer(layer).unwrap().mask.is_none(), "invalid sizes must not apply a mask");
             assert_eq!(preview.session.doc.project.texture_set(SET).unwrap().stack.len(), stack_size, "invalid sizes must not apply a material");
@@ -263,12 +377,47 @@ mod tests {
     }
 
     #[test]
+    fn generator_previews_render_on_the_orb_and_each_starts_from_the_bare_shape() {
+        let size = 24;
+        let mut preview = OrbPreview::new().unwrap();
+        for kind in GeneratorKind::ALL {
+            let pixels = preview.generator(kind, size).unwrap_or_else(|| panic!("{kind:?}"));
+            assert_eq!(pixels.len(), size * size, "{kind:?}");
+            assert!(pixels[0].is_none(), "{kind:?}: the corners are outside the shape");
+            for pixel in pixels.iter().flatten() {
+                assert!((0.0..=1.0).contains(&pixel.mask) && pixel.normal.is_finite() && pixel.coverage > 0.0, "{kind:?}: {pixel:?}");
+            }
+        }
+
+        let (edges, dirt) = (preview.generator(GeneratorKind::EdgeWear, size).unwrap(), preview.generator(GeneratorKind::Dirt, size).unwrap());
+        assert!(difference(&edges, &dirt) > 0.05, "edge wear and dirt differ: {}", difference(&edges, &dirt));
+
+        // A smart mask rendered in between leaves nothing behind
+        preview.mask("dirt_cavities", size).unwrap();
+        assert_eq!(preview.generator(GeneratorKind::EdgeWear, size).unwrap(), edges);
+        assert!(preview.generator(GeneratorKind::EdgeWear, 0).is_none());
+    }
+
+    #[test]
+    fn the_live_grayscale_preview_preserves_an_empty_slot() {
+        let mut preview = OrbPreview::new().unwrap();
+        let generator = Generator::new(GeneratorKind::GrayscaleConversion);
+        let thumbnail = preview.generator(GeneratorKind::GrayscaleConversion, 24).unwrap();
+        let expected = preview.generator_of(generator.clone(), 24).unwrap();
+
+        let live = preview.generator_reading(generator, &[], 24).unwrap();
+
+        assert!(difference(&thumbnail, &expected) > 0.05, "the catalog thumbnail demonstrates the effect on a sample");
+        assert!(live == expected, "the configured generator renders its actual input");
+    }
+
+    #[test]
     fn smart_materials_render_on_the_orb_and_show_their_wear() {
         let size = 24;
         let mut preview = OrbPreview::new().unwrap();
         for material in materials::MATERIALS.iter().filter(|material| material.smart) {
             let id = material.id;
-            let pixels = preview.material(id, size).unwrap_or_else(|| panic!("{id}"));
+            let pixels = preview.material(id, size).unwrap().unwrap_or_else(|| panic!("{id}"));
             assert_eq!(pixels.len(), size * size, "{id}");
             assert!(pixels[0].is_none(), "{id}: the corners are outside the shape");
 
@@ -279,10 +428,10 @@ mod tests {
                 assert!(pixel.normal.is_finite() && pixel.coverage > 0.0, "{id}: {pixel:?}");
             }
         }
-        assert!(preview.material("nope", size).is_none());
+        assert!(preview.material("nope", size).unwrap().is_none());
 
         // Paint chipped at the edges shows the steel under it: the smart material is not its base
-        let (worn, steel) = (preview.material("steel_painted_worn", size).unwrap(), preview.material("steel", size).unwrap());
+        let (worn, steel) = (preview.material("steel_painted_worn", size).unwrap().unwrap(), preview.material("steel", size).unwrap().unwrap());
         let metallic_pixels = |pixels: &[Option<MaterialPreviewPixel>]| pixels.iter().flatten().filter(|pixel| pixel.sample.metallic > 0.5).count();
         let (worn_metallic, steel_metallic) = (metallic_pixels(&worn), metallic_pixels(&steel));
         assert!(worn_metallic > 0 && worn_metallic < steel_metallic / 2, "bare steel only at the worn edges: {worn_metallic} of {steel_metallic}");
@@ -291,7 +440,7 @@ mod tests {
         assert_ne!(base_colors(&worn), base_colors(&steel));
 
         // Each material starts from the bare orb: rendering another one in between changes nothing
-        preview.material("iron_rusted", size).unwrap();
-        assert_eq!(preview.material("steel_painted_worn", size).unwrap(), worn);
+        preview.material("iron_rusted", size).unwrap().unwrap();
+        assert_eq!(preview.material("steel_painted_worn", size).unwrap().unwrap(), worn);
     }
 }

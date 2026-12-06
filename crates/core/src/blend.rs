@@ -212,6 +212,7 @@ fn soft_light(a: f32, b: f32) -> f32 {
     if b <= 0.5 {
         return a - (1.0 - 2.0 * b) * a * (1.0 - a);
     }
+
     let d = if a <= 0.25 { ((16.0 * a - 12.0) * a + 4.0) * a } else { a.sqrt() };
     a + (2.0 * b - 1.0) * (d - a)
 }
@@ -301,6 +302,7 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     if mx - mn <= 1e-6 {
         return [0.0; 3];
     }
+
     c.map(|v| (v - mn) * s / (mx - mn))
 }
 

@@ -11,6 +11,7 @@
 //! 4. Power preference: [`wgpu::PowerPreference::HighPerformance`] (default for 3D painting) prefers discrete GPUs,
 //!    [`wgpu::PowerPreference::LowPower`] prefers integrated GPUs, and [`wgpu::PowerPreference::None`] preserves system order.
 //! 5. Backend preference: native backends (Vulkan, Metal, DX12) before OpenGL.
+//!    On Windows, prefer Vulkan when the candidates otherwise rank equally.
 
 use std::sync::Arc;
 
@@ -83,27 +84,25 @@ pub fn pick_adapter_index(candidates: &[Candidate], named_filter: Option<&str>, 
         .iter()
         .enumerate()
         .min_by_key(|(orig_idx, c)| {
-            // Surface support is required; unsupported adapters rank last.
+            // The selected adapter must be able to present to the window
             let surface_penalty = !c.surface_supported;
 
-            // Explicit named filter (e.g. --gpu nvidia, WGPU_ADAPTER_NAME=3080).
             let name_penalty = match named_filter {
                 Some(filter) => !c.matches_filter(filter),
                 None => false,
             };
 
-            // Hardware GPUs before software/CPU rasterizers.
             let software_penalty = c.is_software();
 
-            // Native backends before OpenGL (except when preserving system order).
+            // Preserve system backend order when no power preference is set
             let backend_rank = match (power, c.backend) {
                 (PowerPreference::None, _) => 0,
+                (_, Backend::Dx12) if cfg!(windows) => 1,
                 (_, Backend::Vulkan | Backend::Metal | Backend::Dx12) => 0,
-                (_, Backend::Gl) => 1,
-                _ => 2,
+                (_, Backend::Gl) => 2,
+                _ => 3,
             };
 
-            // Power preference ranking.
             let power_rank = match power {
                 PowerPreference::HighPerformance => match c.device_type {
                     DeviceType::DiscreteGpu => 0,
@@ -144,6 +143,22 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
     if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
         create.power_preference = effective_power;
 
+        // Use the same GPU memory policy as headless rendering and baking
+        create.instance_descriptor.memory_budget_thresholds = texturecraft_ui_egui::gpu_memory::instance_thresholds();
+        let device_descriptor = create.device_descriptor.clone();
+        create.device_descriptor = Arc::new(move |adapter| {
+            let mut descriptor = device_descriptor(adapter);
+            texturecraft_ui_egui::gpu_memory::configure_device_memory(adapter, &mut descriptor);
+
+            // Request adapter limits so compositor bands fit the same budget as headless renders
+            descriptor.required_limits = adapter.limits();
+
+            // Ask for app-managed pipeline caching only on adapters that expose it
+            descriptor.required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
+
+            descriptor
+        });
+
         let filter = effective_filter.clone();
         create.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
             let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::new(a, surface)).collect();
@@ -171,6 +186,7 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
             adapters.get(chosen_idx).cloned().ok_or_else(|| "selected adapter index out of range".to_string())
         }));
     }
+
     Ok(())
 }
 
@@ -224,6 +240,20 @@ mod tests {
 
         let selected = pick_adapter_index(&candidates, None, PowerPreference::None);
         assert_eq!(selected, Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefers_vulkan_and_keeps_dx12_available() {
+        let dx12 = dummy_candidate("Discrete GPU", DeviceType::DiscreteGpu, Backend::Dx12, true);
+        let vulkan = dummy_candidate("Discrete GPU", DeviceType::DiscreteGpu, Backend::Vulkan, true);
+        let mut candidates = [dx12, vulkan];
+        let power = PowerPreference::HighPerformance;
+        assert_eq!(pick_adapter_index(&candidates, None, power), Some(1));
+        assert_eq!(pick_adapter_index(&candidates, Some("dx12"), power), Some(0));
+        assert_eq!(pick_adapter_index(&candidates, None, PowerPreference::None), Some(0));
+        candidates[1].surface_supported = false;
+        assert_eq!(pick_adapter_index(&candidates, None, power), Some(0));
     }
 
     #[test]

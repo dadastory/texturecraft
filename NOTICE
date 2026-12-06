@@ -12,6 +12,41 @@ Third-party material
 This product bundles third-party material under its own licenses, listed below. The per-file
 list (author, source, license) is in ATTRIBUTION.md.
 
+PhotoCraft Linux pen and display probing code, adapted in apps/texturecraft/src/xwayland_pen.rs
+from storytold/photocraft at 830316b775f1f6734498ac6e39fd1298955ff93f.
+Copyright (c) 2026 ArtCraft Team and the PhotoCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Linux X11 setup probe components:
+- rustix — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
+- x11rb-protocol — MIT OR Apache-2.0. Copyright 2019 x11rb contributors.
+
+Studio Small 09 HDR environment (assets/hdr/studio_small_09_512.hdr),
+by Sergej Majboroda (Poly Haven) — CC0-1.0.
+Source: https://polyhaven.com/a/studio_small_09 (1K HDR, reduced to 512x256).
+
+Native autosave file identity checks use same-file (Unlicense OR MIT).
+Copyright (c) 2017 Andrew Gallant.
+
+Export filename comparison uses ICU4X Unicode normalization data (Unicode-3.0).
+Copyright © 2020–2024 Unicode, Inc. License: https://www.unicode.org/license.txt.
+Native export tests use tempfile (MIT OR Apache-2.0).
+Windows export directory handles use winx (Apache-2.0 WITH LLVM-exception).
+Native shader caching uses dirs (MIT OR Apache-2.0).
+Copyright (c) 2018-2019 dirs-rs contributors.
+
+Windows project loading uses cap-primitives (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT).
+Source: https://github.com/bytecodealliance/cap-std
+
+Native eyedropper components:
+- raw-window-handle — MIT OR Apache-2.0 OR Zlib. Copyright (c) 2019, 2020 Osspial.
+- winsafe — MIT. Copyright (c) 2019-present, Rodrigo Cesar de Freitas Dias.
+- xcap — Apache-2.0.
+- widestring (through xcap on Windows) — MIT OR Apache-2.0.
+- x11rb — MIT OR Apache-2.0. Copyright 2019 x11rb contributors.
+- zbus — MIT. Copyright (c) 2024 Zeeshan Ali Khan and zbus contributors.
+
 Phosphor Icons (compiled in through the egui-phosphor crate) — MIT.
 egui default fonts (compiled in through the epaint_default_fonts crate): Ubuntu-Light — Ubuntu
 Font Licence 1.0; Hack — MIT and Bitstream Vera License; Noto Emoji — SIL Open Font License 1.1;

@@ -15,8 +15,7 @@ pub struct FontFace {
     pub index: u32,
 }
 
-/// Files and faces visited at most (a font folder is never this large, a wrong one may be).
-const MAX_FILES: usize = 20_000;
+/// Faces read at most from one font collection file
 const MAX_FACES_PER_FILE: u32 = 64;
 const MAX_NAME_TABLE: u32 = 1 << 20;
 
@@ -33,36 +32,40 @@ pub fn system_fonts() -> Vec<FontFace> {
 }
 
 fn font_dirs() -> Vec<PathBuf> {
+    let (mut dirs, user) = font_folders();
+    dirs.extend(user);
+    dirs
+}
+
+/// The folders installed fonts are read from: the system's, then the user's own.
+pub fn font_folders() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if cfg!(windows) {
-        let mut v = vec![PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")];
-        v.extend(std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft\\Windows\\Fonts")));
-        v
+        let system = vec![PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")];
+        let user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft\\Windows\\Fonts")).into_iter().collect();
+        (system, user)
     } else if cfg!(target_os = "macos") {
-        let mut v = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/Library/Fonts")];
-        v.extend(home.map(|h| h.join("Library/Fonts")));
-        v
+        let system = vec![PathBuf::from("/System/Library/Fonts"), PathBuf::from("/Library/Fonts")];
+        (system, home.map(|h| h.join("Library/Fonts")).into_iter().collect())
     } else {
-        let mut v = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
-        v.extend(home.iter().flat_map(|h| [h.join(".local/share/fonts"), h.join(".fonts")]));
-        v
+        let system = vec![PathBuf::from("/usr/share/fonts"), PathBuf::from("/usr/local/share/fonts")];
+        (system, home.iter().flat_map(|h| [h.join(".local/share/fonts"), h.join(".fonts")]).collect())
     }
 }
 
 /// Font files under `dir` (a few levels deep).
-fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+fn collect(dir: &Path, depth: usize, fonts: &mut Vec<PathBuf>) {
+    const MAX_FOLDER_DEPTH: usize = 4;
+
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        if out.len() >= MAX_FILES {
-            return;
-        }
-        let path = e.path();
-        match e.file_type() {
-            Ok(t) if t.is_dir() && depth < 4 => collect(&path, depth + 1, out),
-            Ok(t) if t.is_file() => {
-                let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default().to_ascii_lowercase();
-                if matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-                    out.push(path);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_dir() && depth < MAX_FOLDER_DEPTH => collect(&path, depth + 1, fonts),
+            Ok(file_type) if file_type.is_file() => {
+                let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_ascii_lowercase();
+                if matches!(extension.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                    fonts.push(path);
                 }
             }
             _ => {}

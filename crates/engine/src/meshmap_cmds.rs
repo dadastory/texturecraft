@@ -4,10 +4,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rayon::prelude::*;
 use serde_json::{Value, json};
 use texturecraft_compose::{ImageRes, ImageStore};
-use texturecraft_core::{BakedMap, MAX_RESOLUTION, NormalFormat, UDIM_RANGE, udim_at};
+use texturecraft_core::{BakedMap, MAX_RESOLUTION, Project, UDIM_RANGE};
 
 use crate::commands::{CommandSpec, always, bad, strp};
 use crate::set_cmds::ts_param;
@@ -20,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use image as mesh map",
             [],
             None,
-            "{ts?, map: mesh map id (normal, ambientOcclusion, curvature, id, height…), image: resource name} → {map, resolution} — resampled to the size of the set's other mesh maps (or its bake size); a normal map is read in the project's normal format. A UV-tiled set takes one image per tile, named alike with the tile number (`image: \"ao.1001.png\"` finds ao.1002.png…)",
+            "{ts?, map: mesh map id (normal, ambientOcclusion, curvature, id, height…), image: resource name} → {map, resolution} — resampled to the size of the set's other mesh maps (or its bake size); a normal or bent normal map is read in the project's normal format. A UV-tiled set takes one image per tile, named alike with the tile number (`image: \"ao.1001.png\"` finds ao.1002.png…)",
             always,
             set
         ),
@@ -45,42 +44,45 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         None => BTreeMap::from([(FIRST_TILE, image)]),
     };
 
-    let resolution = s.edit("Use image as mesh map", |s| use_images(s, CMD, ts, map, &images))?;
+    let resolution = s.edit("Use image as mesh map", |s| {
+        let resolution = use_images(s, CMD, ts, map, &images)?;
+        detach_imported_sources(&mut s.doc.project, ts, |previous| previous == map);
+        Ok(resolution)
+    })?;
+
     Ok(json!({ "map": map.id(), "resolution": resolution }))
+}
+
+/// A bake, a manual assignment or a clear ends the import link but keeps the image resource
+pub(crate) fn detach_imported_sources(project: &mut Project, texture_set: usize, replaced: impl Fn(BakedMap) -> bool) {
+    for source in project.resource_sources.values_mut() {
+        if source.mesh_map.is_some_and(|slot| slot.texture_set == texture_set && replaced(slot.map)) {
+            source.mesh_map = None;
+        }
+    }
 }
 
 /// The tile number a set without UV tiles keys its one image by
 pub(crate) const FIRST_TILE: u32 = *UDIM_RANGE.start();
 
-/// Use `images` (by UV tile; one at [`FIRST_TILE`] without UV tiles) as mesh map `map` of set `ts` in the caller's edit; returns its width
-pub(crate) fn use_images(s: &mut Session, cmd: &str, ts: usize, map: BakedMap, images: &BTreeMap<u32, Arc<ImageRes>>) -> Result<u32> {
-    let texture_set = s.doc.project.texture_set(ts)?;
-    let grid = texture_set.tile_grid();
-    if let Some(tile) = texture_set.uv_tiles.iter().find(|tile| grid.is_some() && !images.contains_key(tile)) {
-        return Err(bad(cmd, format!("no image for UV tile {tile}")));
-    }
+/// Use `images` (by UV tile; one at [`FIRST_TILE`] without UV tiles) as mesh map `map` of set `texture_set` in the caller's edit; returns its width
+pub(crate) fn use_images(session: &mut Session, command: &str, texture_set: usize, map: BakedMap, images: &BTreeMap<u32, Arc<ImageRes>>) -> Result<u32> {
+    let (width, data) = crate::mesh_map_sampler::MeshMapSampler::new(session, command, texture_set, map, images)?.render(command)?;
 
-    let (width, height) = image_map_size(s, cmd, ts)?;
-
-    let flip_green = map == BakedMap::Normal && s.doc.project.normal_format == NormalFormat::DirectX;
-    let data = match (grid, images.values().next()) {
-        (_, None) => return Err(bad(cmd, "no image to use")),
-        (None, Some(image)) => resample(map.components(), (width, height), flip_green, |u, v| image.sample(u, v)),
-        // An atlas texel reads the image of the tile its mesh UV falls in
-        (Some(grid), Some(_)) => resample(map.components(), (width, height), flip_green, |u, v| {
-            let uv = grid.from_atlas([u, v]);
-            udim_at(uv).and_then(|tile| images.get(&tile)).map_or([0.0; 4], |image| image.sample(uv[0] - uv[0].floor(), uv[1] - uv[1].floor()))
-        }),
-    };
-
-    let entry = s.doc.baked.entry(ts).or_default();
+    let entry = session.doc.baked.entry(texture_set).or_default();
     entry.resolution = width;
     entry.maps.insert(map, Arc::new(data));
-    s.doc.project.texture_set_mut(ts)?.baked.insert(map);
+
+    let set = session.doc.project.texture_set_mut(texture_set)?;
+    set.baked.insert(map);
+
+    // Imported pixels have no bake provenance
+    set.bake_sources.remove(&map);
+
     Ok(width)
 }
 
-/// Dimensions shared by imported mesh maps, checked before allocating the resampled pixels
+/// Dimensions shared by imported mesh maps, checked before allocating the resampled pixels; only memory bounds a UV-tiled set's whole map
 pub(crate) fn image_map_size(s: &Session, cmd: &str, ts: usize) -> Result<(u32, u32)> {
     let texture_set = s.doc.project.texture_set(ts)?;
     let grid = texture_set.tile_grid();
@@ -95,9 +97,8 @@ pub(crate) fn image_map_size(s: &Session, cmd: &str, ts: usize) -> Result<(u32, 
         }
     };
     let empty = width == 0 || height == 0;
-    let too_many_texels = u64::from(width) * u64::from(height) > texturecraft_bake::MAX_TEXELS;
     let too_wide = grid.is_none() && width > MAX_RESOLUTION;
-    if empty || too_many_texels || too_wide {
+    if empty || too_wide {
         return Err(bad(cmd, format!("mesh map size {width} × {height} is too large or empty")));
     }
 
@@ -132,39 +133,26 @@ fn udim_in(name: &str) -> Option<usize> {
     })
 }
 
-/// `w` × `h` texels of `comps` values each from `sample` (atlas UV → RGBA), as stored in the
-/// file (mesh maps hold data, not colors, so nothing is linearized); `flip_green` reads a
-/// DirectX normal map.
-fn resample(comps: usize, (w, h): (u32, u32), flip_green: bool, sample: impl Fn(f32, f32) -> [f32; 4] + Sync) -> Vec<f32> {
-    let mut out = vec![0.0; w as usize * h as usize * comps];
-    out.par_chunks_mut(w as usize * comps).enumerate().for_each(|(y, row)| {
-        let v = (y as f32 + 0.5) / h as f32;
-        for (x, texel) in row.chunks_exact_mut(comps).enumerate() {
-            let mut c = sample((x as f32 + 0.5) / w as f32, v);
-            if flip_green {
-                c[1] = 1.0 - c[1];
-            }
-            for (o, c) in texel.iter_mut().zip(c) {
-                *o = c;
-            }
-        }
-    });
-    out
-}
-
-fn clear(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "textureSet.meshMap.clear";
-    let ts = ts_param(s, p, CMD)?;
-    let map = map_param(p, CMD)?;
-    if !s.doc.baked.get(&ts).is_some_and(|b| b.maps.contains_key(&map)) {
-        return Err(bad(CMD, format!("texture set {ts} has no {} map", map.id())));
+fn clear(session: &mut Session, params: &Value) -> Result<Value> {
+    const COMMAND: &str = "textureSet.meshMap.clear";
+    let texture_set = ts_param(session, params, COMMAND)?;
+    let map = map_param(params, COMMAND)?;
+    if !session.doc.baked.get(&texture_set).is_some_and(|baked| baked.maps.contains_key(&map)) {
+        return Err(bad(COMMAND, format!("texture set {texture_set} has no {} map", map.id())));
     }
-    s.edit("Clear mesh map", |s| {
-        if let Some(b) = s.doc.baked.get_mut(&ts) {
-            b.maps.remove(&map);
+
+    session.edit("Clear mesh map", |session| {
+        if let Some(baked) = session.doc.baked.get_mut(&texture_set) {
+            baked.maps.remove(&map);
         }
-        s.doc.project.texture_set_mut(ts)?.baked.remove(&map);
+
+        let set = session.doc.project.texture_set_mut(texture_set)?;
+        set.baked.remove(&map);
+        set.bake_sources.remove(&map);
+        detach_imported_sources(&mut session.doc.project, texture_set, |previous| previous == map);
+
         Ok(())
     })?;
+
     Ok(Value::Null)
 }

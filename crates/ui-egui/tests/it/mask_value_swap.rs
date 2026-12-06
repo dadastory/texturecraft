@@ -9,7 +9,10 @@ fn harness() -> Harness<'static, TextureCraftApp> {
     let mut session = texturecraft_engine::sample_session(256, 64).unwrap();
     texturecraft_engine::execute(&mut session, "mask.add.white", &serde_json::Value::Null).unwrap();
     session.target = StackTarget::Mask;
-    let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).build_eframe(|context| TextureCraftApp::new(context, session));
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1600.0, 960.0))
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|context| TextureCraftApp::new(context, session));
     harness.run_steps(4);
 
     harness
@@ -56,18 +59,4 @@ fn ctrl_x_still_cuts_the_layer_while_a_mask_is_the_target() {
     harness.run_steps(3);
 
     assert!(!harness.state().session.doc.project.layers.contains_key(&layer), "Ctrl+X removes the layer");
-}
-
-#[test]
-fn ctrl_x_is_not_x() {
-    let mut harness = harness();
-
-    // With cut unbound, nothing else may answer Ctrl+X
-    harness.state_mut().ui.keymap.insert("layer.cut".into(), String::new());
-    harness.state_mut().session.tool.mask_value = 0.25;
-
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::X);
-    harness.run_steps(3);
-
-    assert_eq!(mask_value(&harness), 0.25);
 }

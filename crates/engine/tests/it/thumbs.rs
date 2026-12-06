@@ -1,7 +1,5 @@
 //! Layer-panel thumbnails: they equal a plain CPU evaluation of the same sub-stack at 64 px,
-//! follow edits, drop stale and vanished work, and only render what was asked for.
-
-use std::time::{Duration, Instant};
+//! follow edits through the snapshot's revisions, and survive layers removed under a render.
 
 use serde_json::{Value, json};
 use texturecraft_engine::compose::{Inputs, ThumbImage, ThumbTarget, all_tiles, flatten_layer, mask_image};
@@ -9,7 +7,7 @@ use texturecraft_engine::core::{Channel, ChannelKind, LayerId};
 use texturecraft_engine::geom::UvGBuffer;
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::texel::{from_u16, from_u16_signed, linear_to_srgb};
-use texturecraft_engine::thumbs::{CACHE_ENTRIES, ThumbService};
+use texturecraft_engine::thumbs::ThumbSnapshots;
 use texturecraft_engine::{Session, execute};
 
 const N: u32 = 64;
@@ -80,6 +78,7 @@ fn oracle(s: &Session, target: ThumbTarget) -> ThumbImage {
         let rgba = gray.iter().enumerate().flat_map(|(i, g)| [*g, *g, *g, if gbuf.covered(i) { 255 } else { 0 }]).collect();
         return ThumbImage { width: N, height: N, rgba };
     }
+
     l.mask = None;
     l.channels.insert(channel, texturecraft_engine::core::ChannelBlend::default());
     if let Some(e) = upto {
@@ -97,6 +96,7 @@ fn oracle(s: &Session, target: ThumbTarget) -> ThumbImage {
             if a <= 0.0 {
                 continue;
             }
+
             let v: [f32; 3] = std::array::from_fn(|k| {
                 let raw = px[k.min(comps - 1)];
                 (if channel.kind() == ChannelKind::Signed { from_u16_signed(raw) } else { from_u16(raw) }) / a
@@ -112,26 +112,16 @@ fn oracle(s: &Session, target: ThumbTarget) -> ThumbImage {
     ThumbImage { width: N, height: N, rgba }
 }
 
-/// Frames of `svc` until every target is current (or a timeout).
-fn settle(svc: &mut ThumbService, s: &Session, targets: &[ThumbTarget], clock: &mut f64) {
-    let t0 = Instant::now();
-    loop {
-        *clock += 0.2;
-        svc.begin_frame(s, *clock);
-        for t in targets {
-            svc.get(s, *t);
-        }
-        svc.poll(s);
-        if targets.iter().all(|t| svc.is_fresh(*t)) {
-            return;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(60), "thumbnails never settled");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+/// One app frame: the snapshots refreshed at a time past the debounce.
+fn frame(snapshots: &mut ThumbSnapshots, s: &Session, clock: &mut f64) {
+    *clock += 1.0;
+    snapshots.refresh(s, *clock, None);
 }
 
-fn image(svc: &mut ThumbService, s: &Session, t: ThumbTarget) -> ThumbImage {
-    (*svc.get(s, t).image.expect("a picture")).clone()
+/// The picture of `t` rendered from the current snapshot, as a thumbnail job renders it.
+fn image(snapshots: &ThumbSnapshots, t: ThumbTarget) -> ThumbImage {
+    let (snapshot, _) = snapshots.current().expect("a snapshot");
+    snapshot.render(t).expect("a render").expect("a picture")
 }
 
 #[test]
@@ -147,22 +137,22 @@ fn thumbnails_equal_a_cpu_evaluation_of_the_same_sub_stack() {
         ThumbTarget::Stage { effect: stack.posterize, channel: base_color },
         ThumbTarget::Stage { effect: stack.gen_, channel: base_color },
     ];
-    let (mut service, mut clock) = (ThumbService::new(), 0.0);
+    let (mut snapshots, mut clock) = (ThumbSnapshots::default(), 0.0);
 
-    settle(&mut service, &session, &targets, &mut clock);
+    frame(&mut snapshots, &session, &mut clock);
 
     for target in targets {
-        assert_eq!(image(&mut service, &session, target), oracle(&session, target), "{target:?}");
+        assert_eq!(image(&snapshots, target), oracle(&session, target), "{target:?}");
     }
 
     // The first stage inverts #336699 in linear light
-    let inverted = image(&mut service, &session, targets[3]);
+    let inverted = image(&snapshots, targets[3]);
     let pixel = inverted.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
     let expected = |byte: f32| (linear_to_srgb(1.0 - texturecraft_engine::texel::srgb_to_linear(byte / 255.0)) * 255.0 + 0.5) as i32;
     assert!((i32::from(pixel[0]) - expected(51.0)).abs() <= 1 && (i32::from(pixel[2]) - expected(153.0)).abs() <= 1, "{pixel:?}");
 
     // A position generator must produce a nonuniform mask
-    let mask = image(&mut service, &session, targets[2]);
+    let mask = image(&snapshots, targets[2]);
     let grays: Vec<u8> = mask.rgba.as_chunks::<4>().0.iter().filter(|pixel| pixel[3] == 255).map(|pixel| pixel[0]).collect();
     assert!(grays.iter().max() != grays.iter().min());
 }
@@ -173,19 +163,18 @@ fn earlier_stages_never_show_later_effects_and_hidden_effects_are_bypassed() {
     let st = stack(&mut s);
     let base = Channel::BaseColor;
     let (first, second) = (ThumbTarget::Stage { effect: st.invert, channel: base }, ThumbTarget::Stage { effect: st.posterize, channel: base });
-    let (mut svc, mut clock) = (ThumbService::new(), 0.0);
-    settle(&mut svc, &s, &[first, second], &mut clock);
-    let (a, b) = (image(&mut svc, &s, first), image(&mut svc, &s, second));
+    let (mut snapshots, mut clock) = (ThumbSnapshots::default(), 0.0);
+    frame(&mut snapshots, &s, &mut clock);
+    let (a, b) = (image(&snapshots, first), image(&snapshots, second));
     // Hide the second effect: its stage now shows the first one's result; the first is unchanged.
     execute(&mut s, "effect.set", &json!({"effect": st.posterize.0, "visible": false})).unwrap();
-    settle(&mut svc, &s, &[first, second], &mut clock);
-    assert_eq!(image(&mut svc, &s, first), a);
-    assert_eq!(image(&mut svc, &s, second), a);
+    frame(&mut snapshots, &s, &mut clock);
+    assert_eq!(image(&snapshots, first), a);
+    assert_eq!(image(&snapshots, second), a);
     assert_ne!(a, b, "posterize should change something for the test to mean anything");
     // And the content thumbnail (everything) follows.
     let all = ThumbTarget::Content { layer: st.layer, channel: base };
-    settle(&mut svc, &s, &[all], &mut clock);
-    assert_eq!(image(&mut svc, &s, all), a);
+    assert_eq!(image(&snapshots, all), a);
 }
 
 #[test]
@@ -193,138 +182,47 @@ fn editing_invalidates_and_unrelated_changes_do_not() {
     let mut s = session();
     let st = stack(&mut s);
     let t = ThumbTarget::Content { layer: st.layer, channel: Channel::BaseColor };
-    let (mut svc, mut clock) = (ThumbService::new(), 0.0);
-    settle(&mut svc, &s, &[t], &mut clock);
-    let before = image(&mut svc, &s, t);
-    let rendered = svc.rendered;
-    // A camera move changes the session revision but no thumbnail input: nothing is re-rendered.
+    let (mut snapshots, mut clock) = (ThumbSnapshots::default(), 0.0);
+    frame(&mut snapshots, &s, &mut clock);
+    let before = image(&snapshots, t);
+    let revision = snapshots.revision(t);
+    // A camera move changes the session revision but no thumbnail input: the picture keeps its revision.
     execute(&mut s, "camera.set", &json!({"yaw": 0.7})).ok();
     s.revision += 1;
     for _ in 0..3 {
-        clock += 0.3;
-        svc.begin_frame(&s, clock);
-        svc.get(&s, t);
-        svc.poll(&s);
+        frame(&mut snapshots, &s, &mut clock);
     }
-    assert!(svc.is_fresh(t));
-    assert_eq!(svc.rendered, rendered, "an unrelated change re-rendered a thumbnail");
-    // An edit of the layer re-renders it, and the new picture is the new oracle.
+    assert_eq!(snapshots.revision(t), revision, "an unrelated change moved a thumbnail's revision");
+    // An edit of the layer moves its revision, and the new picture is the new oracle.
     execute(&mut s, "effect.set", &json!({"effect": st.invert.0, "visible": false})).unwrap();
-    clock += 0.3;
-    svc.begin_frame(&s, clock);
-    assert!(!svc.is_fresh(t));
-    settle(&mut svc, &s, &[t], &mut clock);
-    let after = image(&mut svc, &s, t);
+    frame(&mut snapshots, &s, &mut clock);
+    assert_ne!(snapshots.revision(t), revision);
+    let after = image(&snapshots, t);
     assert_ne!(before, after);
     assert_eq!(after, oracle(&s, t));
     // Undo brings the first picture back.
     execute(&mut s, "edit.undo", &Value::Null).unwrap();
-    settle(&mut svc, &s, &[t], &mut clock);
-    assert_eq!(image(&mut svc, &s, t), before);
+    frame(&mut snapshots, &s, &mut clock);
+    assert_eq!(image(&snapshots, t), before);
 }
 
 #[test]
-fn deleting_a_layer_with_a_pending_thumbnail_is_harmless() {
+fn deleting_a_layer_under_a_running_render_is_harmless() {
     let mut s = session();
     let st = stack(&mut s);
     let (a, b) = (ThumbTarget::Content { layer: st.layer, channel: Channel::BaseColor }, ThumbTarget::Mask { layer: st.layer });
-    let mut svc = ThumbService::new();
-    // Queue the work and hand it to the worker, then delete the layer before collecting.
-    svc.begin_frame(&s, 1.0);
-    svc.get(&s, a);
-    svc.get(&s, b);
-    svc.poll(&s);
+    let (mut snapshots, mut clock) = (ThumbSnapshots::default(), 0.0);
+    frame(&mut snapshots, &s, &mut clock);
+    // A job holds the snapshot it was given while the layer is deleted
+    let held = snapshots.current().map(|(snapshot, _)| std::sync::Arc::clone(snapshot)).unwrap();
     execute(&mut s, "layer.remove", &json!({"layer": st.layer.0})).unwrap();
-    let mut clock = 2.0;
-    for _ in 0..200 {
-        clock += 0.2;
-        svc.begin_frame(&s, clock);
-        // The row is gone, so nobody asks for it any more; the pending result is dropped.
-        svc.poll(&s);
-        std::thread::sleep(Duration::from_millis(2));
+    frame(&mut snapshots, &s, &mut clock);
+
+    // The job's render ends without a panic, and the new snapshot has no picture of the layer
+    for target in [a, b] {
+        let _ = held.render(target);
+        assert_eq!(snapshots.current().map(|(snapshot, _)| snapshot.render(target)), Some(Ok(None)), "{target:?}");
     }
-    assert!(!svc.is_fresh(a) && !svc.is_fresh(b));
-    assert_eq!(svc.cached(), 0);
-    assert!(!svc.busy());
-    // Asking for a layer that no longer exists renders nothing and does not panic either.
-    settle_gone(&mut svc, &s, a, &mut clock);
-}
-
-fn settle_gone(svc: &mut ThumbService, s: &Session, t: ThumbTarget, clock: &mut f64) {
-    for _ in 0..20 {
-        *clock += 0.2;
-        svc.begin_frame(s, *clock);
-        svc.get(s, t);
-        svc.poll(s);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(svc.get(s, t).image.is_none());
-}
-
-#[test]
-fn a_result_of_an_older_document_never_replaces_a_newer_one() {
-    let mut s = session();
-    let st = stack(&mut s);
-    let t = ThumbTarget::Content { layer: st.layer, channel: Channel::BaseColor };
-    let mut svc = ThumbService::new();
-    svc.begin_frame(&s, 1.0);
-    svc.get(&s, t);
-    svc.poll(&s); // the job of the first document is running
-    execute(&mut s, "effect.set", &json!({"effect": st.invert.0, "visible": false})).unwrap();
-    let mut clock = 2.0;
-    settle(&mut svc, &s, &[t], &mut clock);
-    // Whatever the first job returned, what is shown is the current document.
-    assert_eq!(image(&mut svc, &s, t), oracle(&s, t));
-}
-
-#[test]
-fn only_requested_rows_render_and_the_cache_is_bounded() {
-    let mut session = session();
-    let layers: Vec<LayerId> = (0..(CACHE_ENTRIES + 30)).map(|_| id(execute(&mut session, "layer.add.paint", &Value::Null).unwrap(), "layer")).collect();
-    let target = |layer: LayerId| ThumbTarget::Content { layer, channel: Channel::BaseColor };
-    let mut service = ThumbService::new();
-
-    // A frame asks for six rows, then scrolling leaves only one visible
-    service.begin_frame(&session, 1.0);
-    for layer in &layers[..6] {
-        service.get(&session, target(*layer));
-    }
-    service.poll(&session);
-    let mut clock = 2.0;
-    for _ in 0..300 {
-        clock += 0.2;
-        service.begin_frame(&session, clock);
-        service.get(&session, target(layers[0]));
-        service.poll(&session);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-
-    assert!(service.is_fresh(target(layers[0])));
-    let completed = layers[..6].iter().filter(|layer| service.is_fresh(target(**layer))).count();
-    assert!(completed <= 3, "{completed} of the scrolled-away rows were rendered");
-
-    // Scrolling through every layer evicts pictures and releases their allocations
-    let mut images = Vec::new();
-    for chunk in layers.chunks(12) {
-        let targets: Vec<ThumbTarget> = chunk.iter().map(|layer| target(*layer)).collect();
-        settle(&mut service, &session, &targets, &mut clock);
-        for target in targets {
-            images.push(std::sync::Arc::downgrade(&service.get(&session, target).image.unwrap()));
-        }
-        assert!(service.cached() <= CACHE_ENTRIES, "{}", service.cached());
-    }
-    clock += 0.2;
-    service.begin_frame(&session, clock);
-    service.poll(&session);
-
-    assert!(service.cached() <= CACHE_ENTRIES, "{}", service.cached());
-    assert!(images.len() > CACHE_ENTRIES);
-    assert!(images.first().unwrap().upgrade().is_none(), "the oldest image was evicted");
-    assert_eq!(images.iter().filter(|image| image.strong_count() > 0).count(), service.cached());
-
-    drop(service);
-
-    assert!(images.iter().all(|image| image.upgrade().is_none()), "closing the cache releases every picture");
 }
 
 #[test]
@@ -335,12 +233,12 @@ fn an_empty_paint_layer_is_transparent_and_a_folder_composites_its_children() {
     let folder = id(execute(&mut session, "layer.group", &json!({"layer": fill.0})).unwrap(), "layer");
     let paint_target = ThumbTarget::Content { layer: paint, channel: Channel::BaseColor };
     let folder_target = ThumbTarget::Content { layer: folder, channel: Channel::BaseColor };
-    let (mut service, mut clock) = (ThumbService::new(), 0.0);
+    let (mut snapshots, mut clock) = (ThumbSnapshots::default(), 0.0);
 
-    settle(&mut service, &session, &[paint_target, folder_target], &mut clock);
+    frame(&mut snapshots, &session, &mut clock);
 
-    assert!(image(&mut service, &session, paint_target).rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0), "nothing painted: nothing shown");
-    let folder_image = image(&mut service, &session, folder_target);
+    assert!(image(&snapshots, paint_target).rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0), "nothing painted: nothing shown");
+    let folder_image = image(&snapshots, folder_target);
     let pixel = folder_image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
     assert!((i32::from(pixel[0]) - 51).abs() <= 1 && (i32::from(pixel[2]) - 153).abs() <= 1, "{pixel:?}");
 }
@@ -352,11 +250,11 @@ fn instances_preview_the_source_content_and_inherited_mask() {
     let mut session = session();
     let stack = stack(&mut session);
     let instance = id(execute(&mut session, "layer.instance", &json!({"layer": stack.layer.0})).unwrap(), "layer");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
     for channel in [Channel::BaseColor, Channel::Roughness] {
-        let source = snapshot.render(ThumbTarget::Content { layer: stack.layer, channel }).unwrap();
-        let preview = snapshot.render(ThumbTarget::Content { layer: instance, channel });
+        let source = snapshot.render(ThumbTarget::Content { layer: stack.layer, channel }).unwrap().unwrap();
+        let preview = snapshot.render(ThumbTarget::Content { layer: instance, channel }).unwrap();
 
         assert!(preview == Some(source), "the instance inherits {channel:?} from its source");
     }
@@ -381,14 +279,14 @@ fn thumbnails_keep_anchor_inputs_from_lower_layers() {
     execute(&mut session, "layer.fill.set", &json!({"channel": "roughness", "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
     execute(&mut session, "mask.add.black", &Value::Null).unwrap();
     let mask_effect = id(execute(&mut session, "effect.add.fill", &json!({"anchor": anchor.0, "anchorChannel": "height"})).unwrap(), "effect");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
     for target in [
         ThumbTarget::Content { layer, channel: Channel::Roughness },
         ThumbTarget::Mask { layer },
         ThumbTarget::Stage { effect: mask_effect, channel: Channel::BaseColor },
     ] {
-        let image = snapshot.render(target).unwrap();
+        let image = snapshot.render(target).unwrap().unwrap();
         let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
         assert!((i32::from(pixel[0]) - 64).abs() <= 1, "{target:?} must read the lower anchor's 0.25, got {pixel:?}");
@@ -402,9 +300,9 @@ fn folder_thumbnails_keep_anchors_outside_the_folder() {
     let (mut session, anchor, layer) = anchor_stack();
     execute(&mut session, "layer.fill.set", &json!({"channel": "roughness", "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
     let folder = id(execute(&mut session, "layer.group", &json!({"layer": layer.0})).unwrap(), "layer");
-    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+    let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
-    let image = snapshot.render(ThumbTarget::Content { layer: folder, channel: Channel::Roughness }).unwrap();
+    let image = snapshot.render(ThumbTarget::Content { layer: folder, channel: Channel::Roughness }).unwrap().unwrap();
     let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
     assert!((i32::from(pixel[0]) - 64).abs() <= 1, "the folder must read the external anchor's 0.25, got {pixel:?}");
@@ -427,10 +325,10 @@ fn effect_only_anchor_reads_keep_the_lower_stack() {
             execute(&mut session, "effect.set", &json!({"effect": effect.0, "anchor": anchor.0, "anchorChannel": "height"})).unwrap();
         }
         let target = if target_kind == "content" { ThumbTarget::Content { layer, channel: Channel::Roughness } } else { ThumbTarget::Mask { layer } };
-        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default()).unwrap();
+        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
         for target in [target, ThumbTarget::Stage { effect, channel: Channel::Roughness }] {
-            let image = snapshot.render(target).unwrap();
+            let image = snapshot.render(target).unwrap().unwrap();
             let pixel = image.rgba.as_chunks::<4>().0.iter().find(|pixel| pixel[3] == 255).unwrap();
 
             assert!((i32::from(pixel[0]) - 64).abs() <= 1, "{target_kind} {target:?} must read the lower anchor's 0.25, got {pixel:?}");

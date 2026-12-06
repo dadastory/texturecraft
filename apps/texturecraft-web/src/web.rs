@@ -1,7 +1,16 @@
 //! The eframe web runner: canvas lookup, backend selection, the loading screen's startup steps,
-//! browser shortcuts the app takes over, the unsaved-changes guard on close, and startup errors
-//! shown in the page.
+//! the page's command API, browser shortcuts the app takes over, the unsaved-changes guard on
+//! close, and startup errors shown in the page.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::mpsc::{Sender, TryRecvError};
+
+use craft::automation::{ControlChannel, ControlRequest, Dispatch};
+use craft::web_api::methods::Methods;
+use craft::web_api::page::{PageApi, Request};
+use serde_json::{Value, json};
 use texturecraft_engine::Session;
 use texturecraft_ui_egui::TextureCraftApp;
 use wasm_bindgen::JsCast as _;
@@ -21,6 +30,7 @@ pub fn start() {
             log::error!("no document");
             return;
         };
+
         let result = match document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) {
             Some(canvas) => run(canvas).await,
             None => Err(format!("the page has no <canvas id=\"{CANVAS_ID}\">")),
@@ -40,9 +50,18 @@ pub fn start() {
 }
 
 async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
-    // The WebAssembly has downloaded and compiled when this runs.
-    step(0.5, "Preparing the sample project…").await;
-    let session = initial_session()?;
+    // The WebAssembly has downloaded and compiled when this runs
+    step(0.5, "Preparing the app…").await;
+
+    let icon_font = bundle_asset("Phosphor.ttf", include_bytes!("../../../vendor/egui-phosphor/res/Phosphor.ttf").len()).await?;
+    let studio = bundle_asset("studio_small_09_512.hdr", include_bytes!("../../../assets/hdr/studio_small_09_512.hdr").len())
+        .await
+        .inspect_err(|error| log::warn!("{error}. Using procedural studio lighting"))
+        .ok();
+    texturecraft_ui_egui::web_assets::install(icon_font, studio);
+
+    // The app starts with no project, like File > Close
+    let session = Session::closed().map_err(|e| e.to_string())?;
     step(0.8, "Starting the renderer…").await;
     let mut options = eframe::WebOptions::default();
     if query().contains("webgl")
@@ -50,25 +69,107 @@ async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
     {
         create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
     }
+
     eframe::WebRunner::new()
         .start(
             canvas,
             options,
             Box::new(|cc| {
+                texturecraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                 let mut app = TextureCraftApp::new(cc, session);
-                app.ui.windows.start = app.ui.prefs.start_window;
                 if let Some(rs) = &cc.wgpu_render_state {
                     let backend = rs.adapter.get_info().backend;
                     log::info!("TextureCraft: wgpu backend {backend:?}");
                     if backend == eframe::wgpu::Backend::Gl {
-                        app.banner = Some(texturecraft_ui_egui::WEBGL_NOTICE);
+                        app.banner = Some(texturecraft_ui_egui::Banner::WebGl);
                     }
+                }
+                let (requests, received) = std::sync::mpsc::channel();
+
+                app.control = Some(ControlChannel::new(received));
+                if let Err(e) = Rc::new(PageApi::new("texturecraft", page_methods(), page_request(requests, cc.egui_ctx.clone()))).install() {
+                    log::warn!("couldn't install window.texturecraft: {e:?}");
                 }
                 Ok(Box::new(app))
             }),
         )
         .await
         .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
+}
+
+/// How often a page request looks for the app's reply, in milliseconds: the app answers between
+/// frames, and a page request has no thread to block on.
+const REPLY_POLL_MS: i32 = 10;
+
+/// The control methods behind `window.texturecraft`'s functions: TextureCraft's own method names
+/// (the control table in `texturecraft_ui_egui::control`), not the engine names of
+/// [`Methods::default`].
+fn page_methods() -> Methods {
+    Methods {
+        commands: Some("command.list"),
+        // `execute` sends `{command, params}`, while `command.run` reads `{id, params}`: the page
+        // runs commands through `request("command.run", {id, params})`.
+        execute: None,
+        doc_inspect: Some("session.inspect"),
+        ui_inspect: Some("ui.inspect"),
+        // PLAN: decision #37 has `ScreenshotParams::from_params` accept the page's `data` field.
+        screenshot: Some("ui.screenshot"),
+    }
+}
+
+/// The page's control requests: each goes to the app's control channel as the desktop server's
+/// would, and the page awaits its reply. A call the page stops waiting for (its timeout) is given
+/// up, so the app never runs it late after the page was told it failed.
+fn page_request(control: Sender<ControlRequest>, ctx: eframe::egui::Context) -> Request {
+    Rc::new(move |method: String, params: Value| -> Pin<Box<dyn Future<Output = Value>>> {
+        let (request, reply) = ControlRequest::new(method, params);
+        let abandon = GiveUpOnDrop(request.dispatch.clone());
+        let sent = control.send(request).is_ok();
+        // The app drains its channel between frames: wake it.
+        ctx.request_repaint();
+        Box::pin(async move {
+            let _abandon = abandon;
+            if !sent {
+                return json!({"ok": false, "error": "TextureCraft is no longer running"});
+            }
+            loop {
+                match reply.try_recv() {
+                    Ok(answer) => return answer,
+                    Err(TryRecvError::Disconnected) => return json!({"ok": false, "error": "TextureCraft dropped the request without an answer"}),
+                    Err(TryRecvError::Empty) => wait(REPLY_POLL_MS).await,
+                }
+            }
+        })
+    })
+}
+
+/// Gives a page request up when its future goes away: a request still queued is then answered as
+/// expired and never runs ([`Dispatch::give_up`]); one already running is unaffected.
+struct GiveUpOnDrop(Dispatch);
+
+impl Drop for GiveUpOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.give_up();
+    }
+}
+
+/// Reads an asset preloaded alongside the Wasm from the packaged site's own URL prefix.
+async fn bundle_asset(name: &str, expected_bytes: usize) -> Result<Vec<u8>, String> {
+    use wasm_bindgen_futures::JsFuture;
+    let window = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
+    let error = |value: wasm_bindgen::JsValue| format!("loading {name} failed: {value:?}");
+    let response = JsFuture::from(window.fetch_with_str(name)).await.map_err(error)?.dyn_into::<web_sys::Response>().map_err(error)?;
+    if !response.ok() {
+        return Err(format!("loading {name} returned HTTP {}", response.status()));
+    }
+
+    let buffer = JsFuture::from(response.array_buffer().map_err(error)?).await.map_err(error)?;
+    let bytes = js_sys::Uint8Array::new(&buffer);
+    if bytes.length() as usize != expected_bytes {
+        return Err(format!("packaged {name} has {} bytes, expected {expected_bytes}", bytes.length()));
+    }
+
+    Ok(bytes.to_vec())
 }
 
 /// Show a startup step on the loading screen and let the browser paint it before the next
@@ -81,17 +182,22 @@ async fn step(progress: f32, status: &str) {
     if let Some(el) = document.get_element_by_id(PROGRESS_ID) {
         let _ = el.set_attribute("value", &progress.to_string());
     }
-    // A timer longer than a frame lets the browser paint the step before work resumes. Not
-    // `requestAnimationFrame`: it never fires in a background tab, which would stall startup.
+    // A timer longer than a frame lets the browser paint the step before work resumes.
+    wait(20).await;
+}
+
+/// Resumes after `ms` milliseconds on a browser timer. Not `requestAnimationFrame`: it never fires
+/// in a background tab, which would stall startup and page requests.
+async fn wait(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 20);
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
-/// The app's shortcuts (Ctrl+S, Ctrl+O, Ctrl+D, F8…) would also trigger the browser's own
+/// The app's shortcuts (Ctrl+S, Ctrl+O, Ctrl+D, F5…) would also trigger the browser's own
 /// actions; take them first. Copy, cut and paste stay with the browser, which turns them into
 /// the clipboard events egui reads. Shortcuts the browser reserves (Ctrl+N, Ctrl+T, Ctrl+W)
 /// never reach the page.
@@ -135,18 +241,6 @@ fn guard_unsaved_changes() {
         log::warn!("couldn't guard unsaved changes on close: {e:?}");
     }
     on_unload.forget();
-}
-
-/// The baked sample project, or an empty material ball if that fails. Texture and bake sizes are
-/// kept small: the web build composites and bakes on one thread (bake 256 took ~12 s to start on a
-/// fast desktop CPU, 128 ~7.5 s).
-fn initial_session() -> Result<Session, String> {
-    texturecraft_engine::sample_session(1024, 128)
-        .or_else(|e| {
-            log::warn!("sample project failed: {e}");
-            Session::new_project("Untitled", texturecraft_engine::geom::primitives::material_ball(), "builtin:material_ball", None, 1024)
-        })
-        .map_err(|e| e.to_string())
 }
 
 fn query() -> String {

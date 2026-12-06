@@ -56,6 +56,7 @@ fn on_edge(verts: &[Vertex], (p, q): (u32, u32), k: u32, n: u32) -> Option<Verte
     if k == 0 || k == n {
         return Some(if k == 0 { a } else { b });
     }
+
     let t = k as f32 / n as f32;
     fn lerp<const N: usize>(x: [f32; N], y: [f32; N], t: f32) -> [f32; N] {
         std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t)

@@ -146,19 +146,19 @@ The full list of what's in it is in [`docs/features.md`](docs/features.md).
 git clone https://github.com/storytold/texturecraft
 cd texturecraft
 
-cargo run --release -p texturecraft                          # desktop app (opens a sample project)
+cargo run --release -p texturecraft                          # desktop app (starts with no project)
 cargo run --release -p texturecraft -- model.glb             # a new project from a mesh
 cargo run --release -p texturecraft -- --control 7878        # + JSON control channel
-cargo run --release -p texturecraft-cli -- mcp               # MCP server (stdio)
+cargo run --release -p texturecraft-cli -- mcp --headless --read-root "$PWD" --write-root "$PWD"   # MCP server (stdio)
 cargo run --release -p texturecraft-cli -- new builtin:crate crate.tcraft --sample
 cargo run --release -p texturecraft-cli -- render crate.tcraft crate.png --samples 256   # path traced
 cargo run --release -p texturecraft-cli -- export crate.tcraft textures                 # headless export
 cd apps/texturecraft-web && trunk serve                      # web build
-cargo xtask ci                                               # fmt, clippy, tests, layering, wasm
+cargo xtask ci                                               # fmt, clippy, tests, layering, wasm (not on Windows)
 ```
 
-You need Rust 1.95 or newer. The app opens with a baked sample project and a start window (new project, open, recent projects); **File ▸ New project** starts
-from a built-in mesh, a project template or your own mesh file (UVs are generated if it has none).
+You need Rust 1.95 or newer. The app opens with no project (**File ▸ Open sample project** loads a baked one, and **File ▸ Close** returns to the empty state).
+**File ▸ New project** starts from your own mesh file and a project template. TextureCraft generates UVs if the mesh has none.
 
 Japanese, Chinese, Korean and Arabic interface text uses the fonts of
 [storytold/craft-fonts](https://github.com/storytold/craft-fonts) where it has them, an optional
@@ -172,16 +172,41 @@ On a machine with several GPUs, `--gpu <part of the name>` or `--power-pref high
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code, giving it the folders it may read and write:
+TextureCraft's MCP server is `texturecraft-cli mcp`: you register the command, and the MCP client
+starts it and speaks MCP with it on stdin/stdout. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked`, or build it with
+`cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli` from there.
+Register it by its absolute path.
+
+**Without a window** (headless): give it the folders the agent may read and write, as absolute
+paths of folders that exist. It refuses to start without both, and reaches no file outside them:
 
 ```sh
-claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --read-root /work/project --write-root /work/project
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-To drive the running app instead, start it with `--control 7878` and bridge to it:
+**In the open window**: turn agents on in TextureCraft, under **Edit ▸ Settings ▸ AI Agents**: tick
+**Let AI agents use this window** (off by default, also when an earlier version saved a Control
+Port; **Allow Agent Control** off still refuses agents). With the suite's `AI-MCP` flag, the *AI
+agents* switch in the ArtCraft settings decides instead, and the page also sets the agent folders and
+what happens while TextureCraft is closed. Then register plain `texturecraft-cli mcp` (no
+`--headless`, no roots): tool calls go to the open window, which `mcp` finds by itself through the
+connection file the window publishes in its settings folder (no port or token in the client's
+configuration). A window started with `--control` doesn't publish it, so start TextureCraft
+without `--control` for this setup (or use `mcp --bridge` for that run: there the path tools are
+unavailable, and `project_save` without a path is File ▸ Save, outside the agent folders). In the
+open window its files are opened and saved in the agent folders, by default
+`Documents/ArtCraft/Agents/TextureCraft` (folders saved on that page win, also after the flag is
+gone). A session that went without a window (TextureCraft closed, or agents off) stays so until
+the MCP client restarts it: restart it after opening TextureCraft or turning agents on. While agents
+are off when it starts, plain `mcp` works without a window and needs both roots, as above; with the
+`AI-MCP` flag it starts without them, and while the switch keeps agents out it then reaches files
+only below roots given to it (none without them). **Allow Agent Control** and the consent govern this agent link only: `texturecraft
+--control <port>` starts its own control server whatever they say, which `mcp --bridge <port>` can
+use (still works for now, but deprecated).
 
 ```sh
-claude mcp add texturecraft-app -- /path/to/texturecraft-cli mcp --bridge 7878
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
 The details are in [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -236,10 +261,12 @@ are built, signed and published. Every bundled asset is listed with its licence 
 
 ### macOS
 
+Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename uses `<arch>`. The `universal` download runs on either Mac.
+
 | Build | File | Notes |
 |---|---|---|
-| App, universal (Apple silicon + Intel) | `texturecraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| App, Apple silicon or Intel | `texturecraft-<ver>-macos-<arch>.dmg` | Signed and notarized |
+| Command-line tool, Apple silicon or Intel | `texturecraft-cli-<ver>-macos-<arch>.zip` | Signed and notarized; the app also carries it as `TextureCraft.app/Contents/MacOS/texturecraft-cli` |
 
 ### Linux
 
@@ -253,9 +280,12 @@ are built, signed and published. Every bundled asset is listed with its licence 
 
 ### FreeBSD
 
+Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
+
 | Build | File |
 |---|---|
 | x86_64 | `texturecraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `texturecraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 
@@ -287,6 +317,13 @@ stand on its own.
 | <img src="https://raw.githubusercontent.com/storytold/texturecraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.texturecraft.png" alt="" width="32" height="32"> | **TextureCraft** | 3D texture painting | [GitHub](https://github.com/storytold/texturecraft) | [Website](https://getartcraft.com/apps/texturecraft) |
 | <img src="https://raw.githubusercontent.com/storytold/craft-anything/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.craft-anything.png" alt="" width="32" height="32"> | **Craft Anything** | See how any software works, then build your own | [GitHub](https://github.com/storytold/craft-anything) | [Website](https://getartcraft.com/apps/craft-anything) |
 | <img src="https://raw.githubusercontent.com/tangency-labs/solidcraft/main/assets/icons/app/linux/exports/hicolor/64x64/apps/io.tangencylabs.solidcraft.png" alt="" width="32" height="32"> | **SolidCraft** | Parametric 3D CAD by Tangency Labs (community app) | [GitHub](https://github.com/tangency-labs/solidcraft) | |
+| <img src="https://raw.githubusercontent.com/storytold/anicraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.anicraft.png" alt="" width="32" height="32"> | **AniCraft** | 2D vector animation | [GitHub: AniCraft](https://github.com/storytold/anicraft) | [Website](https://getartcraft.com/apps/anicraft) |
+|  | **ArtCraft** | AI-assisted image and video creation | [GitHub: ArtCraft](https://github.com/storytold/artcraft) | [Website](https://getartcraft.com/) |
+| <img src="https://raw.githubusercontent.com/storytold/craft-launcher/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.artcraft-launcher.png" alt="" width="32" height="32"> | **ArtCraft Launcher** | Discover and install Craft apps | [GitHub: ArtCraft Launcher](https://github.com/storytold/craft-launcher) | [Releases](https://github.com/storytold/craft-launcher/releases) |
+| <img src="https://raw.githubusercontent.com/storytold/fontcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.fontcraft.png" alt="" width="32" height="32"> | **FontCraft** | Browse, compare and manage fonts | [GitHub: FontCraft](https://github.com/storytold/fontcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/loopcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.loopcraft.png" alt="" width="32" height="32"> | **LoopCraft** | Beats, patterns and songs | [GitHub: LoopCraft](https://github.com/storytold/loopcraft) |  |
+| <img src="https://raw.githubusercontent.com/storytold/materialcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.materialcraft.png" alt="" width="32" height="32"> | **MaterialCraft** | Procedural materials | [GitHub: MaterialCraft](https://github.com/storytold/materialcraft) | [Website](https://getartcraft.com/apps/materialcraft) |
+| <img src="https://raw.githubusercontent.com/storytold/stencilcraft/main/assets/app-icon/hicolor/64x64/apps/ai.storyteller.stencilcraft.png" alt="" width="32" height="32"> | **StencilCraft** | Stencil design and cutting preparation | [GitHub: StencilCraft](https://github.com/storytold/stencilcraft) |  |
 
 And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video studio for artists who want real control.
 

@@ -13,15 +13,18 @@ workspace = true
 name = "texturecraft-web"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 texturecraft-engine = { workspace = true }
 texturecraft-ui-egui = { workspace = true }
 log = { workspace = true }
+# The page's command API (`window.texturecraft`, `web-api`) and the request channel it feeds (`automation`).
+craft = { workspace = true, features = ["automation", "ui", "web-api"] }
+serde_json = { workspace = true }
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-# `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "persistence"] }
+# `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback. No `default_fonts`: the UI takes egui's faces
+# from craft-ui's deflated copies (the wasm is under a download budget).
+eframe = { workspace = true, features = ["wgpu", "accesskit", "persistence"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlCanvasElement", "Location", "KeyboardEvent", "BeforeUnloadEvent", "EventTarget", "AddEventListenerOptions"] }
+web-sys = { version = "0.3", features = ["Window", "Response", "Document", "Element", "HtmlCanvasElement", "Location", "KeyboardEvent", "BeforeUnloadEvent", "EventTarget", "AddEventListenerOptions"] }

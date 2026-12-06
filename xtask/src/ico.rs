@@ -9,9 +9,11 @@ pub fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
     let (Some(sig), Some(ihdr), Some(w), Some(h)) = (png.get(..8), png.get(12..16), png.get(16..20), png.get(20..24)) else {
         return Err("not a PNG file".into());
     };
+
     if sig != SIG || ihdr != b"IHDR" {
         return Err("not a PNG file".into());
     }
+
     let be = |b: &[u8]| b.iter().fold(0u32, |acc, &x| (acc << 8) | u32::from(x));
     Ok((be(w), be(h)))
 }
@@ -70,6 +72,7 @@ pub fn pack_icns(pngs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if pngs.is_empty() {
         return Err("need at least one PNG".into());
     }
+
     let mut body = Vec::new();
     for png in pngs {
         for ty in icns_types(square(png)?)? {
@@ -90,6 +93,7 @@ fn run(args: &[&str], ext: &str, pack: Packer) -> Result<(), String> {
     let [out, inputs @ ..] = args else {
         return Err(format!("usage: cargo xtask {ext} <out.{ext}> <in.png>…"));
     };
+
     let pngs = inputs.iter().map(|p| std::fs::read(p).map_err(|e| format!("read {p}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let file = pack(&pngs)?;
     std::fs::write(out, &file).map_err(|e| format!("write {out}: {e}"))?;

@@ -14,125 +14,27 @@
 //! Not composed: external references, payloads, sublayers and variant sets (each warns once),
 //! inherits and specializes. Time-sampled values use their first sample.
 
-pub(crate) mod codec;
 #[cfg(test)]
 mod tests;
-mod usda;
-mod usdc;
 
 use std::collections::HashMap;
 
+use craft::usd::scene::{Layer, MAX_DEPTH, PrimSpec, Prop, SceneError, Specifier, Val};
 use texturecraft_geom::glam::{DMat4, DQuat, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use super::external::below;
-use super::{Corner, MAX_MESH_FILE_BYTES, MAX_TEXTURE_BYTES, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
+use super::{Corner, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
 use crate::{FormatError, Result, malformed};
 
 pub(crate) const KIND: &str = "USD";
-/// Memory budget for decoded values (numbers are held as f64).
-const MAX_DECODED_BYTES: usize = 1 << 31;
-/// Deepest prim nesting and reference chain followed.
-const MAX_DEPTH: usize = 128;
 /// Composed prims visited (bounds exponential instancing through references).
 const MAX_PRIM_VISITS: usize = 1_000_000;
-
-/// A decoded value: numbers (scalars, vectors, quaternions as w x y z, matrices row-major and
-/// bools all flattened), tokens / strings / asset paths, or paths.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Val {
-    Num(Vec<f64>),
-    Tok(Vec<String>),
-    Path(Vec<String>),
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Prop {
-    /// Declared type (`point3f[]`, `texCoord2f[]`, `rel`, ...).
-    pub type_name: String,
-    pub value: Option<Val>,
-    pub interpolation: Option<String>,
-    /// The first connection source (`name.connect`): an attribute path.
-    pub connect: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Specifier {
-    #[default]
-    Def,
-    Over,
-    Class,
-}
-
-/// One prim spec of a layer.
-#[derive(Debug, Default)]
-pub(crate) struct PrimSpec {
-    pub name: String,
-    pub path: String,
-    pub type_name: String,
-    pub specifier: Specifier,
-    pub active: Option<bool>,
-    pub props: HashMap<String, Prop>,
-    pub children: Vec<usize>,
-    /// Internal references: absolute prim paths in this layer.
-    pub references: Vec<String>,
-}
-
-/// A parsed layer: prim specs (index 0 is the pseudo-root) and stage metadata.
-#[derive(Debug)]
-pub(crate) struct Layer {
-    pub prims: Vec<PrimSpec>,
-    pub meters_per_unit: Option<f64>,
-    pub up_axis: Option<String>,
-    pub warnings: Vec<String>,
-}
-
-impl Layer {
-    pub fn new() -> Layer {
-        Layer { prims: vec![PrimSpec { path: "/".into(), ..PrimSpec::default() }], meters_per_unit: None, up_axis: None, warnings: Vec::new() }
-    }
-
-    /// Add a prim spec named `name` under prim `parent`.
-    pub fn add_prim(&mut self, parent: usize, name: &str) -> usize {
-        let path = match self.prims.get(parent) {
-            Some(p) if p.path == "/" => format!("/{name}"),
-            Some(p) => format!("{}/{name}", p.path),
-            None => format!("/{name}"),
-        };
-        let id = self.prims.len();
-        self.prims.push(PrimSpec { name: name.into(), path, ..PrimSpec::default() });
-        if let Some(p) = self.prims.get_mut(parent) {
-            p.children.push(id);
-        }
-        id
-    }
-
-    pub fn warn(&mut self, msg: &str) {
-        if !self.warnings.iter().any(|w| w == msg) {
-            self.warnings.push(msg.into());
-        }
-    }
-}
-
-/// Charges decoded data against [`MAX_DECODED_BYTES`].
-pub(crate) struct Budget(usize);
-
-impl Budget {
-    pub fn new() -> Budget {
-        Budget(MAX_DECODED_BYTES)
-    }
-
-    pub fn take(&mut self, bytes: usize) -> Result<()> {
-        self.0 =
-            self.0.checked_sub(bytes).ok_or_else(|| FormatError::TooLarge(format!("the USD file decodes to more than {} MiB", MAX_DECODED_BYTES >> 20)))?;
-        Ok(())
-    }
-}
 
 pub(crate) fn read(file_name: &str, bytes: &[u8]) -> Result<RawMesh> {
     crate::guard(KIND, || {
         if super::extension(file_name) == "usdz" {
             let (layer, mut package) = read_usdz(bytes)?;
-            compose(&layer, Some(&mut package as &mut dyn Assets))
+            compose(&layer, Some(&mut package))
         } else {
             compose(&read_layer(bytes)?, None)
         }
@@ -141,14 +43,12 @@ pub(crate) fn read(file_name: &str, bytes: &[u8]) -> Result<RawMesh> {
 
 /// A `.usda` / `.usdc` / `.usd` layer, by content.
 fn read_layer(bytes: &[u8]) -> Result<Layer> {
-    let mut budget = Budget::new();
-    if bytes.starts_with(codec::MAGIC) {
-        usdc::read(bytes, &mut budget)
-    } else if bytes.trim_ascii_start().starts_with(b"#usda") {
-        usda::read(bytes, &mut budget)
-    } else {
-        Err(malformed(KIND, "neither a USD text layer (#usda) nor a Crate binary (PXR-USDC)"))
-    }
+    craft::usd::scene::read_layer(bytes).map_err(|e| match e {
+        SceneError::Malformed(m) => malformed(KIND, m),
+        SceneError::TooLarge(m) => FormatError::TooLarge(m),
+        SceneError::Unsupported(m) => FormatError::Unsupported(m),
+        SceneError::Invalid(m) => FormatError::Invalid(m),
+    })
 }
 
 /// A `.usdz` package: its files, and the folder of the layer read (asset paths are relative
@@ -159,44 +59,15 @@ struct Package<'a> {
 }
 
 impl Package<'_> {
-    /// Entry `name`'s bytes, at most `cap` (None when missing, larger or unreadable).
-    fn read(&mut self, name: &str, cap: u64) -> Option<Vec<u8>> {
-        zip_entry(&mut self.zip, name, cap)
+    /// Entry `name`'s bytes (None when missing or unreadable).
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        zip_entry(&mut self.zip, name)
     }
-}
 
-/// Where a stage's texture files come from.
-trait Assets {
-    /// The file asset path `asset` names (relative to the layer's folder), at most
-    /// [`MAX_TEXTURE_BYTES`].
-    fn asset(&mut self, asset: &str) -> Option<Vec<u8>>;
-}
-
-impl Assets for Package<'_> {
     fn asset(&mut self, asset: &str) -> Option<Vec<u8>> {
         let rel = asset.trim_start_matches("./").trim_start_matches('/');
         let path = if self.dir.is_empty() { rel.to_string() } else { format!("{}/{rel}", self.dir) };
-        self.read(&path, MAX_TEXTURE_BYTES)
-            .or_else(|| self.read(rel, MAX_TEXTURE_BYTES))
-            .or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?, MAX_TEXTURE_BYTES))
-    }
-}
-
-/// The texture files next to a loose layer, kept under their paths below its folder.
-struct Loose<'f> {
-    found: &'f mut dyn FnMut(&str) -> Option<Vec<u8>>,
-    files: Vec<(String, Vec<u8>)>,
-}
-
-impl Assets for Loose<'_> {
-    fn asset(&mut self, asset: &str) -> Option<Vec<u8>> {
-        let name = below(asset);
-        if let Some((_, data)) = self.files.iter().find(|(n, _)| Some(n) == name.as_ref()) {
-            return Some(data.clone());
-        }
-        let data = (self.found)(asset).filter(|d| d.len() as u64 <= MAX_TEXTURE_BYTES)?;
-        self.files.push((name?, data.clone()));
-        Some(data)
+        self.read(&path).or_else(|| self.read(rel)).or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?))
     }
 }
 
@@ -205,20 +76,28 @@ impl Assets for Loose<'_> {
 pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
     crate::guard(KIND, || {
         let layer = read_layer(bytes)?;
-        let mut loose = Loose { found, files: Vec::new() };
+        let mut files = Vec::new();
         let mut stage = Stage::new(&layer);
-        for p in layer.prims.iter().filter(|p| p.type_name == "Material") {
-            stage.base_color(&p.name, Some(&mut loose));
+        for material in layer.prims.iter().filter(|prim| prim.type_name == "Material") {
+            let Some((_, Some(texture))) = stage.diffuse_inputs(&material.name) else { continue };
+            let Some(asset) = stage.token(&texture, "inputs:file") else { continue };
+            let name = below(asset);
+            if files.iter().any(|(path, _)| Some(path) == name.as_ref()) {
+                continue;
+            }
+
+            // The reader records warnings for unresolved references
+            if let (Some(data), Some(name)) = (found(asset), name) {
+                files.push((name, data));
+            }
         }
-        if loose.files.is_empty() {
+
+        if files.is_empty() {
             return Ok(None);
         }
-        let total = loose.files.iter().fold(bytes.len() as u64, |t, (_, d)| t.saturating_add(d.len() as u64));
-        if total > MAX_MESH_FILE_BYTES {
-            return Err(FormatError::TooLarge("the USD layer and its textures exceed 2 GiB".into()));
-        }
+
         let leaf = std::path::Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or("layer.usd");
-        crate::mesh_export::usd::usdz(leaf, bytes, &loose.files).map(Some)
+        crate::mesh_export::usd::usdz(leaf, bytes, &files).map(Some)
     })
 }
 
@@ -228,11 +107,13 @@ fn read_usdz(bytes: &[u8]) -> Result<(Layer, Package<'_>)> {
     if zip.len() > MAX_ZIP_ENTRIES {
         return Err(FormatError::TooLarge(format!("the usdz package has more than {MAX_ZIP_ENTRIES} entries")));
     }
+
     let name = zip.file_names().flatten().filter(|n| matches!(super::extension(n).as_str(), "usda" | "usdc" | "usd")).min_by_key(|n| zip.index_for_name(n));
     let name = name.ok_or_else(|| malformed(KIND, "the usdz package contains no USD layer"))?.into_owned();
     let dir = name.rsplit_once('/').map_or("", |(d, _)| d).to_string();
     let mut package = Package { zip, dir };
-    let data = package.read(&name, MAX_MESH_FILE_BYTES).ok_or_else(|| FormatError::TooLarge("the usdz layer is unreadable or larger than 2 GiB".into()))?;
+    let data = package.read(&name).ok_or_else(|| malformed(KIND, "the usdz layer is unreadable"))?;
+
     Ok((read_layer(&data)?, package))
 }
 
@@ -250,7 +131,7 @@ struct Stage<'a> {
 /// A composed prim: its specs, strongest first (the prim, then what it references).
 type Composed = Vec<usize>;
 
-fn compose(layer: &Layer, mut assets: Option<&mut (dyn Assets + '_)>) -> Result<RawMesh> {
+fn compose(layer: &Layer, mut assets: Option<&mut Package<'_>>) -> Result<RawMesh> {
     let mut stage = Stage::new(layer);
     for w in &layer.warnings {
         stage.sink.warn(w.clone());
@@ -263,6 +144,7 @@ fn compose(layer: &Layer, mut assets: Option<&mut (dyn Assets + '_)>) -> Result<
     names.dedup();
     let mut stage = Stage { sink: PolygonSink::default(), ..stage };
     raw.base_colors = names.iter().filter_map(|n| stage.base_color(n, assets.as_deref_mut())).collect();
+
     Ok(raw)
 }
 
@@ -296,6 +178,7 @@ impl<'a> Stage<'a> {
             if out.contains(&s) || depth > MAX_DEPTH {
                 continue;
             }
+
             out.push(s);
             let Some(spec) = self.spec(s) else { continue };
             let targets: Vec<usize> = spec
@@ -338,18 +221,25 @@ impl<'a> Stage<'a> {
         Some(out)
     }
 
-    /// Base color of the Material prim named `name` (bindings name materials by their last path
-    /// element): its UsdPreviewSurface's `diffuseColor` value, or the texture of the UsdUVTexture
-    /// connected to it when `assets` holds the file (white × the texture's `scale`).
-    fn base_color(&mut self, name: &str, assets: Option<&mut (dyn Assets + '_)>) -> Option<RawBaseColor> {
+    /// Resolve the preview surface and its optional diffuse texture for import and packaging.
+    fn diffuse_inputs(&mut self, name: &str) -> Option<(Composed, Option<Composed>)> {
         let path = self.layer.prims.iter().find(|p| p.type_name == "Material" && p.name == name)?.path.clone();
         let material = self.prim_at(&path)?;
         let surface = self.connected_prim(&material, "outputs:surface").filter(|s| self.token(s, "info:id") == Some("UsdPreviewSurface"))?;
+        let texture = self.connected_prim(&surface, "inputs:diffuseColor").filter(|t| self.token(t, "info:id") == Some("UsdUVTexture"));
+
+        Some((surface, texture))
+    }
+
+    /// Base color of the Material prim named `name` (bindings name materials by their last path
+    /// element): its UsdPreviewSurface's `diffuseColor` value, or the texture of the UsdUVTexture
+    /// connected to it when `assets` holds the file (white × the texture's `scale`).
+    fn base_color(&mut self, name: &str, assets: Option<&mut Package<'_>>) -> Option<RawBaseColor> {
+        let (surface, texture) = self.diffuse_inputs(name)?;
         let rgb = |v: &[f64]| match v {
             [r, g, b, ..] => Some(Vec4::new(*r as f32, *g as f32, *b as f32, 1.0)).filter(|c| c.is_finite()),
             _ => None,
         };
-        let texture = self.connected_prim(&surface, "inputs:diffuseColor").filter(|t| self.token(t, "info:id") == Some("UsdUVTexture"));
         let image = texture.as_ref().and_then(|t| assets?.asset(self.token(t, "inputs:file")?));
         let factor = match (&image, texture) {
             (Some(_), Some(t)) => self.nums(&t, "inputs:scale").and_then(rgb).unwrap_or(Vec4::ONE),
@@ -420,6 +310,7 @@ impl<'a> Stage<'a> {
         if self.visits > MAX_PRIM_VISITS || depth > MAX_DEPTH {
             return Err(FormatError::TooLarge("the USD prim hierarchy is too large, too deep or instanced too often".into()));
         }
+
         let (local, reset) = self.xform(c);
         let world = if reset { self.global } else { parent } * local;
         let binding = self.binding(c).or(binding);
@@ -459,6 +350,7 @@ impl<'a> Stage<'a> {
                 (m, reset) = (DMat4::IDENTITY, true);
                 continue;
             }
+
             let (invert, name) = match op.strip_prefix("!invert!") {
                 Some(n) => (true, n),
                 None => (false, op.as_str()),
@@ -469,6 +361,7 @@ impl<'a> Stage<'a> {
                 self.sink.warn(format!("xform op \"{name}\" is missing or not supported and was ignored"));
                 continue;
             };
+
             if invert {
                 step = if step.determinant().abs() > 1e-300 { step.inverse() } else { DMat4::IDENTITY };
             }
@@ -486,6 +379,7 @@ impl<'a> Stage<'a> {
             if self.type_name(&child) != "GeomSubset" || !self.shown(&child) {
                 continue;
             }
+
             let family_ok = self.token(&child, "familyName").is_none_or(|f| f == "materialBind");
             let faces_ok = self.token(&child, "elementType").is_none_or(|e| e == "face");
             let (Some(material), true) = (self.binding(&child), family_ok && faces_ok) else { continue };
@@ -543,11 +437,13 @@ impl<'a> Stage<'a> {
             self.sink.warn(format!("mesh \"{name}\" has no points or faces and was skipped"));
             return Ok(());
         };
+
         let total: f64 = counts.iter().map(|n| n.max(0.0)).sum();
         if total > indices.len() as f64 {
             self.sink.warn(format!("mesh \"{name}\" has fewer face vertex indices than its face sizes need and was skipped"));
             return Ok(());
         }
+
         let sizes = (points.len() / 3, indices.len(), counts.len());
         let normals = self.primvar(c, "primvars:normals", 3, sizes).or_else(|| self.primvar(c, "normals", 3, sizes));
         let uvs = self.uv_primvar(c, sizes);
@@ -567,6 +463,7 @@ impl<'a> Stage<'a> {
             if n < 3 || holes.contains(&face) {
                 continue;
             }
+
             corners.clear();
             for corner in start..end {
                 let point = indices.get(corner).copied().and_then(index);
@@ -576,6 +473,7 @@ impl<'a> Stage<'a> {
                     p: m.transform_point3(Vec3::from(p)),
                     n: normals.as_ref().and_then(|pv| pv.get::<3>(at)).map(|v| nm * Vec3::from(v)),
                     uv: uvs.as_ref().and_then(|pv| pv.get::<2>(at)).map(|[u, v]| Vec2::new(u, 1.0 - v)),
+                    color: None,
                 });
             }
             if flip {

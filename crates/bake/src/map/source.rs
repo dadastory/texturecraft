@@ -1,3 +1,4 @@
+use super::part_key::part_key;
 use super::sampling::{generated_hue, interpolate, splitmix64};
 use crate::BakeRequest;
 use crate::tracing::{ANY, TraceMesh};
@@ -8,7 +9,7 @@ use texturecraft_geom::glam::{Vec2, Vec4};
 use texturecraft_geom::{BaseColor, Bvh, Mesh, Surface};
 use texturecraft_texel::{linear_to_srgb, srgb_to_linear};
 
-pub(super) struct Source<'a> {
+pub(crate) struct Source<'a> {
     pub(super) mesh: &'a Mesh,
     bvh: &'a Bvh,
     pub(super) part: Vec<u32>,
@@ -23,7 +24,7 @@ pub(super) struct Source<'a> {
 
 impl<'a> Source<'a> {
     /// `request`'s low and high poly, their mesh names keyed from one shared table so the bake can match a low-poly part to its high-poly part
-    pub(super) fn of_request(request: &BakeRequest<'a>) -> (Source<'a>, Option<Source<'a>>) {
+    pub(crate) fn of_request(request: &BakeRequest<'a>) -> (Source<'a>, Option<Source<'a>>) {
         let settings = &request.settings.high_poly;
         let mut name_keys = HashMap::new();
         let low = Source::new(request.mesh, request.bvh, request.low_base_color, &[], &settings.low_suffix, settings, &mut name_keys);
@@ -50,21 +51,24 @@ impl<'a> Source<'a> {
         let mut mesh_ids = Vec::with_capacity(mesh.submeshes.len());
         let mut part_keys = Vec::with_capacity(mesh.submeshes.len());
         let backface_suffix = settings.ignore_backface_suffix.trim().to_lowercase();
+
         for (part_index, submesh) in mesh.submeshes.iter().enumerate() {
             let first_triangle = (submesh.start / 3) as usize;
             let last_triangle = (submesh.start.saturating_add(submesh.count) / 3) as usize;
             let range = first_triangle.min(last_triangle)..last_triangle.min(triangle_count);
             part.get_mut(range.clone()).unwrap_or_default().fill(part_index as u32);
-            let name = submesh.name.trim().to_lowercase();
-            let ignore_backface = !backface_suffix.is_empty() && name.ends_with(&backface_suffix);
+
+            let (key, ignore_backface, name) = part_key(&submesh.name, suffix, &backface_suffix, keys);
             backface_culling.get_mut(range).unwrap_or_default().fill(ignore_backface);
-            let name = if ignore_backface { name.strip_suffix(&backface_suffix).unwrap_or(&name) } else { &name };
-            part_keys.push(match_key(name, suffix, keys));
+            part_keys.push(key);
+
             let next = mesh_keys.len() as u32;
             let file_id = file_ids.get(part_index).copied().unwrap_or(0);
-            mesh_ids.push(*mesh_keys.entry((file_id, name.to_owned())).or_insert(next));
+            mesh_ids.push(*mesh_keys.entry((file_id, name)).or_insert(next));
         }
+
         let key = part.iter().map(|part_index| part_keys.get(*part_index as usize).copied().unwrap_or(ANY)).collect();
+
         Source {
             mesh,
             bvh,
@@ -79,7 +83,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    pub(super) fn trace(&self) -> TraceMesh<'_> {
+    pub(crate) fn trace(&self) -> TraceMesh<'_> {
         TraceMesh { mesh: self.mesh, bvh: self.bvh, keys: &self.key, backface_culling: &self.backface_culling }
     }
 
@@ -119,6 +123,8 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The material's base colour at `uv` (bilinear, wrapping), sRGB RGBA times its factor; white
+/// where there is no texture or the UV is not finite.
 fn base_color(material: &BaseColor, uv: Vec2) -> Vec4 {
     let sampled_color = if material.texels.is_empty() || !uv.is_finite() {
         Vec4::ONE
@@ -130,19 +136,31 @@ fn base_color(material: &BaseColor, uv: Vec2) -> Vec4 {
             Vec4::new(srgb_to_linear(color(0)), srgb_to_linear(color(1)), srgb_to_linear(color(2)), color(3))
         };
         let (fx, fy) = (uv.x * width as f32 - 0.5, uv.y * height as f32 - 0.5);
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x, y) = (x0 as i64, y0 as i64);
-        texel(x, y).lerp(texel(x + 1, y), tx).lerp(texel(x, y + 1).lerp(texel(x + 1, y + 1), tx), ty)
+        if fx.is_finite() && fy.is_finite() {
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - x0, fy - y0);
+            let (x, y) = (x0 as i64, y0 as i64);
+            let (x1, y1) = (x.saturating_add(1), y.saturating_add(1));
+            texel(x, y).lerp(texel(x1, y), tx).lerp(texel(x, y1).lerp(texel(x1, y1), tx), ty)
+        } else {
+            Vec4::ONE
+        }
     };
     let color = sampled_color * material.factor;
     Vec4::new(linear_to_srgb(color.x), linear_to_srgb(color.y), linear_to_srgb(color.z), color.w)
 }
 
-fn match_key(name: &str, suffix: &str, keys: &mut HashMap<String, u32>) -> u32 {
-    let name = name.trim().to_lowercase();
-    let suffix = suffix.trim().to_lowercase();
-    let base = name.strip_suffix(suffix.as_str()).filter(|_| !suffix.is_empty()).unwrap_or(&name).to_string();
-    let next = keys.len() as u32;
-    *keys.entry(base).or_insert(next)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sampling at huge but finite UVs returns a finite colour instead of overflowing.
+    #[test]
+    fn base_color_sampling_survives_huge_finite_uvs() {
+        let material = BaseColor { factor: Vec4::ONE, width: 2, height: 2, texels: vec![[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]] };
+        for uv in [Vec2::new(1.0e30, 0.5), Vec2::new(0.5, -1.0e30), Vec2::splat(f32::MAX), Vec2::splat(1.0e6)] {
+            let c = base_color(&material, uv);
+            assert!(c.is_finite(), "{uv}: {c}");
+        }
+    }
 }

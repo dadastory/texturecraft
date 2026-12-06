@@ -1,11 +1,16 @@
 //! Brush settings and alpha shapes.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::ImageRes;
 use texturecraft_geom::glam::{Mat3, Vec3};
 use texturecraft_texel::noise;
 
-use crate::alphas::AlphaImage;
+pub use crate::stamp_blending::StampBlending;
+
+use crate::alpha_params::AlphaParams;
+use crate::alphas::{self, AlphaImage, LibraryAlpha, LibraryAlphaParams};
 
 /// How the stamp plane is oriented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -90,26 +95,42 @@ impl BrushAlpha {
 /// is set, else the procedural alpha.
 #[derive(Clone, Copy)]
 pub struct Shape<'a> {
-    pub alpha: BrushAlpha,
-    pub image: Option<&'a ImageRes>,
-    pub library: Option<&'a AlphaImage>,
-    /// Mip level of `library` to sample (set per stamp by [`Shape::at_radius`]).
-    pub level: usize,
+    alpha: BrushAlpha,
+    image: Option<&'a ImageRes>,
+    library: Option<&'a AlphaImage>,
+    params: AlphaParams,
+    rotation: (f32, f32),
+    level: usize,
 }
 
-impl Shape<'_> {
-    /// Shape value at local stamp coordinates (see [`BrushAlpha::sample`]).
+impl<'a> Shape<'a> {
+    pub fn new(alpha: BrushAlpha, image: Option<&'a ImageRes>, library: Option<&'a AlphaImage>, params: AlphaParams) -> Self {
+        Self { alpha, image, library, params, rotation: params.rotation.to_radians().sin_cos(), level: 0 }
+    }
+
+    /// Shape value at local stamp coordinates (see [`BrushAlpha::sample`]), placed and graded by
+    /// the [`AlphaParams`]: the same for image, library and procedural alphas.
     pub fn sample(&self, lx: f32, ly: f32, hardness: f32, seed: u32) -> f32 {
-        match (self.image, self.library) {
-            (Some(img), _) => image_alpha(img, lx, ly),
-            (None, Some(lib)) => lib.sample(self.level, lx, ly),
-            (None, None) => self.alpha.sample(lx, ly, hardness, seed),
-        }
+        let (sin, cos) = self.rotation;
+        let (x, y) = ((lx * cos + ly * sin) / self.params.size_x, (-lx * sin + ly * cos) / self.params.size_y);
+        let value = match (self.image, self.library) {
+            (Some(img), _) => image_alpha(img, x, y),
+            (None, Some(lib)) => lib.sample(self.level, x, y),
+            (None, None) if self.alpha == BrushAlpha::Round && self.params.roundness < 1.0 => {
+                // Between the square's edge distance (0) and the circle's (1)
+                let (square, circle) = (x.abs().max(y.abs()), (x * x + y * y).sqrt());
+                1.0 - smoothstep(hardness.min(0.999), 1.0, square + (circle - square) * self.params.roundness)
+            }
+            (None, None) => self.alpha.sample(x, y, hardness, seed),
+        };
+        self.params.grade(value, lx, ly)
     }
 
     /// This shape for a stamp `radius` texels wide (picks the library alpha's mip level).
     pub fn at_radius(self, radius: f32) -> Self {
-        Shape { level: self.library.map_or(0, |l| l.level_for(radius)), ..self }
+        // A shrunk alpha covers fewer texels, so it wants a finer mip level
+        let covered = radius * self.params.size_x.min(self.params.size_y);
+        Shape { level: self.library.map_or(0, |l| l.level_for(covered)), ..self }
     }
 }
 
@@ -121,6 +142,7 @@ pub fn image_alpha(img: &ImageRes, lx: f32, ly: f32) -> f32 {
     if !(x.abs() <= 1.0 && y.abs() <= 1.0) {
         return 0.0;
     }
+
     let [r, g, b, a] = img.sample(x * 0.5 + 0.5, 0.5 - y * 0.5);
     ((0.2126 * r + 0.7152 * g + 0.0722 * b) * a).clamp(0.0, 1.0)
 }
@@ -168,8 +190,8 @@ fn full_turn() -> f32 {
     FULL_TURN_DEGREES
 }
 
-/// [`Symmetry::angle_span`] of a full turn
-pub const FULL_TURN_DEGREES: f32 = 360.0;
+// A full turn is the angle span every crate measures turns against
+pub use texturecraft_core::FULL_TURN_DEGREES;
 
 /// Most radial copies a brush paints
 pub const MAX_RADIAL_COPIES: u8 = 32;
@@ -257,25 +279,6 @@ impl Symmetry {
     }
 }
 
-/// Particle brush: every stamp emits particles that slide down the surface under gravity
-/// (world −Y), painting small dabs along their tracks instead of the stamp itself.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Particles {
-    pub enabled: bool,
-    /// Particles per stamp.
-    pub count: u32,
-    /// Simulation steps per particle (one dab each).
-    pub lifetime: u32,
-    /// Distance slid per step, relative to the particle size (0 = particles stay put).
-    pub gravity: f32,
-}
-
-impl Default for Particles {
-    fn default() -> Self {
-        Particles { enabled: false, count: 4, lifetime: 24, gravity: 1.0 }
-    }
-}
-
 /// Brush parameters (the "Brush" properties section plus tool-bar values).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushSettings {
@@ -283,10 +286,15 @@ pub struct BrushSettings {
     pub size: f32,
     /// Pen pressure may shrink the size down to this fraction.
     pub min_size: f32,
+    /// Pen pressure shrinks the size towards `min_size`; on for projects saved before it could be turned off
+    #[serde(default = "pressure_on")]
+    pub size_pressure: bool,
     /// Per-stamp alpha 0..1.
     pub flow: f32,
     /// Caps a whole stroke 0..1.
     pub opacity: f32,
+    #[serde(default)]
+    pub stamp_blending: StampBlending,
     /// Distance between stamps as a fraction of the diameter.
     pub spacing: f32,
     /// Start of the edge falloff (0 soft … 1 hard).
@@ -311,6 +319,12 @@ pub struct BrushSettings {
     /// Built-in library alpha id used as the stamp shape (see [`crate::alphas`]).
     #[serde(default)]
     pub alpha_library: Option<String>,
+    /// Generator changes for the selected library alpha. Missing settings are its defaults.
+    #[serde(default, skip_serializing_if = "LibraryAlphaParams::is_empty")]
+    pub alpha_library_params: LibraryAlphaParams,
+    /// Extent, rotation, roundness, contrast and invert of whichever alpha is used.
+    #[serde(default)]
+    pub alpha_params: AlphaParams,
     /// Only paint surfaces facing the camera.
     pub backface_culling: bool,
     /// Half-depth of the stamp volume relative to the radius (thinner = less bleed into folds).
@@ -318,8 +332,6 @@ pub struct BrushSettings {
     pub symmetry: Symmetry,
     /// Size in screen space (constant on screen) instead of world space.
     pub screen_space: bool,
-    #[serde(default)]
-    pub particles: Particles,
 }
 
 impl Default for BrushSettings {
@@ -327,8 +339,10 @@ impl Default for BrushSettings {
         BrushSettings {
             size: 0.02,
             min_size: 0.05,
+            size_pressure: true,
             flow: 1.0,
             opacity: 1.0,
+            stamp_blending: StampBlending::default(),
             spacing: 0.1,
             hardness: 0.5,
             angle: 0.0,
@@ -343,16 +357,36 @@ impl Default for BrushSettings {
             alpha: BrushAlpha::Round,
             alpha_image: None,
             alpha_library: None,
+            alpha_library_params: LibraryAlphaParams::new(),
+            alpha_params: AlphaParams::default(),
             backface_culling: true,
             depth: 1.0,
             symmetry: Symmetry::default(),
             screen_space: false,
-            particles: Particles::default(),
         }
     }
 }
 
 impl BrushSettings {
+    pub fn library_alpha(&self) -> Option<&'static LibraryAlpha> {
+        self.alpha_library.as_deref().and_then(alphas::find)
+    }
+
+    pub fn library_alpha_image(&self) -> Option<Arc<AlphaImage>> {
+        self.library_alpha().map(|alpha| alpha.configured_image(&self.alpha_library_params))
+    }
+
+    /// Radius of a 2D (UV) stamp as a fraction of the UV square at pen `pressure` 0..1: twice the brush size, shrunk towards `min_size` by a light pen (shared by painting and the 2D cursor)
+    pub fn uv_stamp_radius(&self, pressure: f32) -> f32 {
+        self.size * 2.0 * self.pressure_size(pressure)
+    }
+
+    /// The fraction of the size a stamp gets at pen `pressure` 0..1: full when size pressure is off
+    pub fn pressure_size(&self, pressure: f32) -> f32 {
+        let pressure = pressure.clamp(0.0, 1.0);
+        if self.size_pressure && pressure < 1.0 { self.min_size + (1.0 - self.min_size) * pressure } else { 1.0 }
+    }
+
     /// Clamp every value into its valid range (input from UI, CLI or agents)
     pub fn sanitized(&self) -> BrushSettings {
         let clamp_finite = |value: f32, min: f32, max: f32, default: f32| if value.is_finite() { value.clamp(min, max) } else { default };
@@ -372,6 +406,8 @@ impl BrushSettings {
             jitter_flow: clamp_finite(self.jitter_flow, 0.0, 1.0, 0.0),
             jitter_position: clamp_finite(self.jitter_position, 0.0, 4.0, 0.0),
             depth: clamp_finite(self.depth, 0.05, 4.0, 1.0),
+            alpha_params: self.alpha_params.sanitized(),
+            alpha_library_params: self.library_alpha().map(|alpha| alpha.sanitized_parameters(&self.alpha_library_params)).unwrap_or_default(),
             symmetry: Symmetry {
                 radial: self.symmetry.radial.min(MAX_RADIAL_COPIES),
                 axis: self.symmetry.axis.min(LAST_AXIS),
@@ -379,19 +415,45 @@ impl BrushSettings {
                 angle_span: clamp_finite(self.symmetry.angle_span, 0.0, FULL_TURN_DEGREES, FULL_TURN_DEGREES),
                 ..self.symmetry
             },
-            particles: Particles {
-                enabled: self.particles.enabled,
-                count: self.particles.count.clamp(1, 16),
-                lifetime: self.particles.lifetime.clamp(1, 128),
-                gravity: clamp_finite(self.particles.gravity, 0.0, 2.0, 1.0),
-            },
             ..self.clone()
         }
     }
 }
 
+fn pressure_on() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn size_pressure_off_keeps_a_light_pen_at_full_size() {
+        let pressed = BrushSettings { size: 0.1, min_size: 0.2, ..BrushSettings::default() };
+        let mouse = BrushSettings { size_pressure: false, ..pressed.clone() };
+
+        assert!(pressed.uv_stamp_radius(0.3) < mouse.uv_stamp_radius(0.3));
+        assert_eq!(mouse.uv_stamp_radius(0.3), mouse.uv_stamp_radius(1.0));
+    }
+
+    #[test]
+    fn settings_saved_before_the_size_pressure_switch_keep_pen_pressure() {
+        let mut saved = serde_json::to_value(BrushSettings { size_pressure: false, ..BrushSettings::default() }).unwrap();
+        saved.as_object_mut().unwrap().remove("size_pressure");
+
+        let loaded: BrushSettings = serde_json::from_value(saved).unwrap();
+
+        assert!(loaded.size_pressure);
+    }
+
+    #[test]
+    fn uv_stamp_radius_follows_pen_pressure() {
+        let b = BrushSettings { size: 0.1, min_size: 0.5, ..BrushSettings::default() };
+        assert!((b.uv_stamp_radius(1.0) - 0.2).abs() < 1e-6);
+        assert!((b.uv_stamp_radius(0.5) - 0.15).abs() < 1e-6);
+        assert!((b.uv_stamp_radius(0.0) - 0.1).abs() < 1e-6);
+        assert!((b.uv_stamp_radius(7.0) - 0.2).abs() < 1e-6, "pressure clamps to 1");
+    }
+
     use super::*;
 
     #[test]
@@ -410,9 +472,9 @@ mod tests {
 
     #[test]
     fn image_alpha_follows_the_image_and_is_zero_outside() {
-        // Left half white, right half black (2×1 image, sampled at texel centers).
-        let img = ImageRes { width: 2, height: 1, rgba: vec![[1.0; 4], [0.0, 0.0, 0.0, 1.0]], srgb: true };
-        let shape = Shape { alpha: BrushAlpha::Round, image: Some(&img), library: None, level: 0 };
+        // Left half white, right half black (2×1 image, sampled at texel centers)
+        let img = ImageRes::new(2, 1, vec![[1.0; 4], [0.0, 0.0, 0.0, 1.0]], true);
+        let shape = Shape::new(BrushAlpha::Round, Some(&img), None, AlphaParams::default());
         assert!(shape.sample(-0.5, 0.0, 0.5, 0) > 0.99);
         assert!(shape.sample(0.5, 0.0, 0.5, 0) < 0.01);
         assert_eq!(shape.sample(1.5, 0.0, 0.5, 0), 0.0);
@@ -426,5 +488,117 @@ mod tests {
         assert_eq!(b.flow, 1.0);
         assert!(b.hardness < 1.0);
         assert!(b.spacing > 0.0);
+    }
+
+    /// A grid over the stamp square and beyond it
+    fn grid() -> impl Iterator<Item = (f32, f32)> {
+        (-30..=30).flat_map(|i| (-30..=30).map(move |j| (i as f32 / 20.0, j as f32 / 20.0)))
+    }
+
+    /// Width and height (in grid steps) of the area where `shape` is above zero
+    fn extent(shape: &Shape, hardness: f32) -> (usize, usize) {
+        let (mut xs, mut ys) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        for (x, y) in grid().filter(|&(x, y)| shape.sample(x, y, hardness, 1) > 0.0) {
+            xs.insert((x * 20.0) as i32);
+            ys.insert((y * 20.0) as i32);
+        }
+        (xs.len(), ys.len())
+    }
+
+    fn procedural(alpha: BrushAlpha, params: AlphaParams) -> Shape<'static> {
+        Shape::new(alpha, None, None, params)
+    }
+
+    #[test]
+    fn default_parameters_reproduce_every_alpha_exactly() {
+        let img = ImageRes::new(3, 2, vec![[1.0; 4], [0.3, 0.3, 0.3, 1.0], [0.0, 0.0, 0.0, 1.0], [0.6, 0.6, 0.6, 1.0], [0.9; 4], [0.1, 0.1, 0.1, 1.0]], true);
+        let library = crate::alphas::library().first().map(|alpha| alpha.image());
+        let kinds = BrushAlpha::ALL.map(|alpha| Shape::new(alpha, None, None, AlphaParams::default()));
+        for shape in kinds.into_iter().chain([
+            Shape::new(BrushAlpha::Round, Some(&img), None, AlphaParams::default()),
+            Shape::new(BrushAlpha::Round, None, library, AlphaParams::default()),
+        ]) {
+            for (x, y) in grid() {
+                let before = match (shape.image, shape.library) {
+                    (Some(img), _) => image_alpha(img, x, y),
+                    (None, Some(lib)) => lib.sample(shape.level, x, y),
+                    (None, None) => shape.alpha.sample(x, y, 0.4, 7),
+                };
+
+                assert_eq!(shape.sample(x, y, 0.4, 7).to_bits(), before.to_bits(), "{:?} at ({x}, {y})", shape.alpha);
+            }
+        }
+    }
+
+    #[test]
+    fn size_x_half_halves_the_width_and_keeps_the_height() {
+        for alpha in [BrushAlpha::Round, BrushAlpha::Square] {
+            let (width, height) = extent(&procedural(alpha, AlphaParams::default()), 0.5);
+            let (narrow_width, narrow_height) = extent(&procedural(alpha, AlphaParams { size_x: 0.5, ..AlphaParams::default() }), 0.5);
+            assert_eq!(narrow_height, height, "{alpha:?}");
+            assert!((narrow_width as f32 - width as f32 / 2.0).abs() <= 2.0, "{alpha:?}: {narrow_width} of {width}");
+
+            let (flat_width, flat_height) = extent(&procedural(alpha, AlphaParams { size_y: 0.25, ..AlphaParams::default() }), 0.5);
+            assert_eq!(flat_width, width, "{alpha:?}");
+            assert!((flat_height as f32 - height as f32 / 4.0).abs() <= 2.0, "{alpha:?}: {flat_height} of {height}");
+        }
+    }
+
+    #[test]
+    fn sizes_apply_to_image_and_library_alphas_too() {
+        let img = ImageRes::new(1, 1, vec![[1.0; 4]], true);
+        let params = AlphaParams { size_x: 0.5, ..AlphaParams::default() };
+        let image = Shape::new(BrushAlpha::Round, Some(&img), None, params);
+        assert_eq!((image.sample(0.4, 0.0, 0.5, 0) > 0.99, image.sample(0.6, 0.0, 0.5, 0)), (true, 0.0));
+
+        let library = crate::alphas::find("square").map(|alpha| alpha.image());
+        let shape = |params| Shape::new(BrushAlpha::Round, None, library, params);
+        assert!(shape(AlphaParams::default()).sample(0.7, 0.0, 0.5, 0) > 0.5, "a library square is wide open");
+        assert_eq!(shape(params).sample(0.7, 0.0, 0.5, 0), 0.0);
+    }
+
+    #[test]
+    fn invert_flips_values_inside_the_stamp_square_only() {
+        let invert = AlphaParams { invert: true, ..AlphaParams::default() };
+        for alpha in BrushAlpha::ALL {
+            for (x, y) in grid() {
+                let (plain, inverted) = (procedural(alpha, AlphaParams::default()).sample(x, y, 0.5, 3), procedural(alpha, invert).sample(x, y, 0.5, 3));
+                let expected = if x.abs() <= 1.0 && y.abs() <= 1.0 { 1.0 - plain } else { 0.0 };
+                assert!((inverted - expected).abs() < 1e-6, "{alpha:?} at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn roundness_zero_turns_the_round_shape_into_a_square_footprint() {
+        let square = AlphaParams { roundness: 0.0, ..AlphaParams::default() };
+        assert_eq!(procedural(BrushAlpha::Round, AlphaParams::default()).sample(0.9, 0.9, 0.5, 0), 0.0, "a circle leaves the corner empty");
+        assert!(procedural(BrushAlpha::Round, square).sample(0.9, 0.9, 0.5, 0) > 0.0);
+        assert_eq!(extent(&procedural(BrushAlpha::Round, square), 0.99), extent(&procedural(BrushAlpha::Square, AlphaParams::default()), 0.99));
+
+        let half = AlphaParams { roundness: 0.5, ..AlphaParams::default() };
+        let (round, rounded) = (procedural(BrushAlpha::Round, AlphaParams::default()), procedural(BrushAlpha::Round, half));
+        assert!(rounded.sample(0.75, 0.75, 0.5, 0) > round.sample(0.75, 0.75, 0.5, 0), "between circle and square");
+
+        // Other shapes have no roundness
+        let star = |params| procedural(BrushAlpha::Star, params).sample(0.3, 0.2, 0.5, 0);
+        assert_eq!(star(square), star(AlphaParams::default()));
+    }
+
+    #[test]
+    fn contrast_steepens_the_values_around_one_half() {
+        let sharp = AlphaParams { contrast: 4.0, ..AlphaParams::default() };
+        let (soft, hard) = (procedural(BrushAlpha::Round, AlphaParams::default()), procedural(BrushAlpha::Round, sharp));
+        let [low, high] = [0.8, 0.3].map(|x| (soft.sample(x, 0.0, 0.0, 0), hard.sample(x, 0.0, 0.0, 0)));
+        assert!(low.0 < 0.5 && low.1 < low.0, "dark values get darker: {low:?}");
+        assert!(high.0 > 0.5 && high.1 > high.0, "light values get lighter: {high:?}");
+        assert_eq!(hard.sample(1.2, 0.0, 0.0, 0), 0.0, "outside the shape stays empty");
+    }
+
+    #[test]
+    fn sanitize_clamps_alpha_parameters() {
+        let wild = AlphaParams { size_x: 0.0, size_y: f32::NAN, rotation: f32::NAN, roundness: 3.0, contrast: -2.0, invert: true };
+        let clean = BrushSettings { alpha_params: wild, ..BrushSettings::default() }.sanitized().alpha_params;
+        assert_eq!(clean, AlphaParams { size_x: crate::alpha_params::MIN_ALPHA_SIZE, size_y: 1.0, rotation: 0.0, roundness: 1.0, contrast: 1.0, invert: true });
     }
 }

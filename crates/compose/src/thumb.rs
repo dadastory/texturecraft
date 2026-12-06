@@ -7,6 +7,8 @@
 //! same code the viewport uses (just on a small G-buffer), so a thumbnail always agrees with
 //! what the stack really computes. Nothing here mutates the caller's project.
 
+use std::collections::BTreeSet;
+
 use texturecraft_core::{BlendMode, Channel, ChannelBlend, ChannelKind, LayerId, Project};
 use texturecraft_texel::{TILE, from_u16, from_u16_signed, linear_to_srgb};
 
@@ -27,6 +29,33 @@ pub enum ThumbTarget {
     Stage { effect: LayerId, channel: Channel },
 }
 
+impl ThumbTarget {
+    /// Whether a pixel edit can reach the layer drawn by this picture. A picture
+    /// drawing the surrounding stack also depends on its anchors and compare inputs.
+    pub fn reads_paint(self, project: &Project, content: &BTreeSet<LayerId>, masks: &BTreeSet<LayerId>) -> bool {
+        let root = match self {
+            Self::Content { layer, .. } | Self::Mask { layer } => layer,
+            Self::Stage { effect, .. } => {
+                let Some((owner, _)) = project.effect(effect) else { return true };
+                owner
+            }
+        };
+        let tree = project.render_tree(&[root]);
+        if !tree.is_disjoint(content) || reads_surrounding_stack(project, &tree) {
+            return true;
+        }
+
+        // content_plan clears the root and source masks, but a folder still draws its children with theirs
+        let content_only = matches!(self, Self::Content { .. });
+        let owner = project.content_layer(root).map(|layer| layer.id);
+        tree.intersection(masks).any(|&id| !(content_only && (id == root || Some(id) == owner)))
+    }
+}
+
+fn reads_surrounding_stack(project: &Project, tree: &BTreeSet<LayerId>) -> bool {
+    tree.iter().any(|id| crate::eval::reads_stack(project, *id))
+}
+
 /// An 8-bit RGBA thumbnail (straight alpha). Alpha is 0 where the mesh does not cover the
 /// texture and, for a paint or fill layer's content, where the layer has nothing; the view
 /// paints its own background there.
@@ -37,6 +66,12 @@ pub struct ThumbImage {
     pub rgba: Vec<u8>,
 }
 
+mod thumb_output;
+pub use thumb_output::ThumbOutput;
+
+mod thumb_plan;
+pub use thumb_plan::ThumbPlan;
+
 /// The thumbnail of `target`, computed at `inp.gbuf`'s size, which must be square (use a
 /// [`THUMB_TEXELS`] G-buffer; None otherwise). None for an unknown layer or effect, a layer without that channel, or a
 /// mask that does not exist.
@@ -44,15 +79,8 @@ pub fn render(inp: &Inputs, target: ThumbTarget) -> Option<ThumbImage> {
     if inp.gbuf.width != inp.gbuf.height {
         return None;
     }
-    match target {
-        ThumbTarget::Content { layer, channel } => content(inp, layer, channel, None),
-        ThumbTarget::Mask { layer } => mask(inp, layer, None),
-        ThumbTarget::Stage { effect, channel } => {
-            let (owner, _) = inp.project.effect(effect)?;
-            let in_mask = inp.project.layers.get(&owner)?.mask.as_ref().is_some_and(|m| m.effects.iter().any(|e| e.id == effect));
-            if in_mask { mask(inp, owner, Some(effect)) } else { content(inp, owner, channel, Some(effect)) }
-        }
-    }
+
+    ThumbPlan::new(inp.project, inp.ts, target)?.render(inp)
 }
 
 /// Force the requested layer visible, retaining the stack needed by anchor readers.
@@ -60,7 +88,7 @@ fn solo(project: &Project, texture_set: usize, id: LayerId, channel: Option<Chan
     let mut cut = project.clone();
 
     // Ordinary previews need no neighbouring layers or their filter allocations
-    if !project.render_tree(&[id]).iter().any(|layer| crate::eval::reads_anchor(project, *layer)) {
+    if !reads_surrounding_stack(project, &project.render_tree(&[id])) {
         cut.texture_sets.get_mut(texture_set)?.stack = vec![id];
     }
 
@@ -85,14 +113,14 @@ fn truncate_after(list: &mut Vec<texturecraft_core::Effect>, last: LayerId) -> b
     }
 }
 
-fn content(inputs: &Inputs, layer: LayerId, channel: Channel, through_effect: Option<LayerId>) -> Option<ThumbImage> {
-    let set = inputs.project.texture_set(inputs.ts).ok()?;
+fn content_plan(project: &Project, texture_set: usize, layer: LayerId, channel: Channel, through_effect: Option<LayerId>) -> Option<ThumbPlan> {
+    let set = project.texture_set(texture_set).ok()?;
     if !set.channel_list().contains(&channel) {
         return None;
     }
 
     // An instance draws its source's effects
-    let mut cut = solo(inputs.project, inputs.ts, layer, Some(channel))?;
+    let mut cut = solo(project, texture_set, layer, Some(channel))?;
     let owner = cut.content_layer(layer)?.id;
     for id in [layer, owner] {
         let content = cut.layers.get_mut(&id)?;
@@ -106,17 +134,9 @@ fn content(inputs: &Inputs, layer: LayerId, channel: Channel, through_effect: Op
         return None;
     }
 
-    let cut_inputs = Inputs { project: &cut, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
-    let (width, height) = (inputs.gbuf.width, inputs.gbuf.height);
-
     // Paint and fill previews retain coverage; folders composite over channel defaults
-    if !cut.layers.get(&owner)?.is_group() {
-        let flat = flatten_layer(&cut_inputs, layer, &all_tiles(width, height))?;
-        return Some(encode_flat(&flat, channel, width, height));
-    }
-
-    let comp = crate::eval::thumbnail::composite_layer(&cut_inputs, layer, channel)?;
-    Some(encode_channel(&comp, channel, inputs))
+    let output = if cut.layers.get(&owner)?.is_group() { ThumbOutput::Composite(channel) } else { ThumbOutput::Flat(channel) };
+    Some(ThumbPlan { project: cut, layer, output })
 }
 
 /// Encode the flattened (premultiplied value, coverage) tiles of `channel`: alpha is coverage.
@@ -128,12 +148,14 @@ fn encode_flat(flat: &[FlatTile], channel: Channel, w: u32, h: u32) -> ThumbImag
         if *c != channel {
             continue;
         }
+
         for (o, px) in buf.chunks_exact(comps + 1).enumerate() {
             let (x, y) = (tx * TILE + o as u32 % TILE, ty * TILE + o as u32 / TILE);
             let a = px.get(comps).map_or(0.0, |v| from_u16(*v));
             if x >= w || y >= h || a <= 0.0 {
                 continue;
             }
+
             let mut v = [0.0f32; 3];
             for (k, slot) in v.iter_mut().enumerate() {
                 let raw = px.get(k.min(comps - 1)).copied().unwrap_or(0);
@@ -159,8 +181,8 @@ fn display(channel: Channel, v: [f32; 3]) -> [u8; 3] {
     }
 }
 
-fn mask(inputs: &Inputs, layer: LayerId, through_effect: Option<LayerId>) -> Option<ThumbImage> {
-    let mut cut = solo(inputs.project, inputs.ts, layer, None)?;
+fn mask_plan(project: &Project, texture_set: usize, layer: LayerId, through_effect: Option<LayerId>) -> Option<ThumbPlan> {
+    let mut cut = solo(project, texture_set, layer, None)?;
     let owner = cut.mask_owner(layer);
     let mask = cut.layers.get_mut(&owner)?.mask.as_mut()?;
     mask.enabled = true;
@@ -170,9 +192,13 @@ fn mask(inputs: &Inputs, layer: LayerId, through_effect: Option<LayerId>) -> Opt
         return None;
     }
 
-    let cut_inputs = Inputs { project: &cut, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
+    Some(ThumbPlan { project: cut, layer, output: ThumbOutput::Mask(layer) })
+}
+
+/// The gray mask of `layer` in the cut project of `inputs`
+fn mask(inputs: &Inputs, layer: LayerId) -> Option<ThumbImage> {
     let (width, height) = (inputs.gbuf.width, inputs.gbuf.height);
-    let gray = mask_image(&cut_inputs, layer, width)?;
+    let gray = mask_image(inputs, layer, width)?;
     let mut rgba = Vec::with_capacity((width * height) as usize * 4);
     for y in 0..height {
         for x in 0..width {

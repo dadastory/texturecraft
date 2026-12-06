@@ -1,13 +1,17 @@
-//! Project-level commands: new project, sample project, smart materials, inspection.
+//! Project-level commands: new project, rename, sample project, smart materials, inspection.
 
 use serde_json::{Value, json};
 use texturecraft_compose::BakedMaps;
 use texturecraft_core::{BakeResolution, CurvatureMethod};
 use texturecraft_geom::primitives;
+use web_time::Instant;
 
 use crate::commands::{CommandSpec, always, bad, boolp, strp, u64p};
 use crate::materials::Place;
 use crate::{Result, Session, cmd};
+
+/// Longest project name, in characters; it goes into export file names.
+pub const MAX_PROJECT_NAME_CHARS: usize = 128;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -23,11 +27,20 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("project.sample", "Open sample project", ["File"], None, "{}", always, sample),
         cmd!("project.inspect", "Inspect project", [], None, "{}", always, |s, _| Ok(crate::inspect::session(s))),
         cmd!(
+            "project.rename",
+            "Rename project",
+            [],
+            None,
+            "{name: 1-128 characters without control characters} — the name `$project` stands for in export file names; the project file keeps its own name",
+            always,
+            rename
+        ),
+        cmd!(
             "material.apply",
             "Add smart material",
             [],
             None,
-            "{material: id or label, above?: layer id, inside?: bool, index?: n} — above the selection by default; `above` (+ `inside` for a folder) or `index` in the top-level stack (0 = bottom) place it",
+            "{material: id or label, above?: layer id, inside?: bool, below?: layer id, top?: true, index?: n} — above the selection by default; `above` (+ `inside` for a folder), `below`, `top` or `index` in the top-level stack (0 = bottom) place it",
             always,
             material
         ),
@@ -49,6 +62,30 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.switch_to(next);
     Ok(crate::inspect::session(s))
+}
+
+/// Trim and validate a proposed name without changing the project.
+pub fn validate_project_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().nth(MAX_PROJECT_NAME_CHARS).is_some() || name.chars().any(char::is_control) {
+        return Err(bad("project.rename", format!("`name` must be 1-{MAX_PROJECT_NAME_CHARS} characters without control characters")));
+    }
+
+    Ok(name)
+}
+
+fn rename(session: &mut Session, params: &Value) -> Result<Value> {
+    let name = validate_project_name(strp(params, "name").unwrap_or_default())?;
+
+    // The same name is not an undo step and leaves a saved project unmodified
+    if name != session.doc.project.name {
+        session.edit("Rename project", |session| {
+            session.doc.project.name = name.to_owned();
+            Ok(())
+        })?;
+    }
+
+    Ok(json!({ "name": name }))
 }
 
 fn material(s: &mut Session, p: &Value) -> Result<Value> {
@@ -82,7 +119,7 @@ pub fn sample_session(resolution: u32, bake_resolution: u32) -> Result<Session> 
     // Paint above the smart material so new strokes remain visible
     for set_index in (0..session.set_count()).rev() {
         session.active_set = set_index;
-        session.selected.remove(&set_index);
+        session.select_none(set_index);
         crate::execute(&mut session, "layer.add.paint", &Value::Null)?;
     }
     session.undo.clear();
@@ -91,7 +128,9 @@ pub fn sample_session(resolution: u32, bake_resolution: u32) -> Result<Session> 
 }
 
 fn sample(s: &mut Session, _: &Value) -> Result<Value> {
-    let next = sample_session(2048, 1024)?;
+    let started = Instant::now();
+    let mut next = sample_session(2048, 1024)?;
+    next.log.performance(format!("Sample project setup and mesh-map baking completed in {} ms", started.elapsed().as_millis()));
     s.switch_to(next);
     Ok(crate::inspect::session(s))
 }

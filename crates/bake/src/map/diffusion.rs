@@ -21,11 +21,13 @@ pub(crate) fn diffuse(pixels: &mut [f32], components: usize, padding: &DilationM
             if !valid.iter().any(|covered| *covered) {
                 continue;
             }
+
             fill(&mut values, &valid, tile_width, tile_height, components);
             for (index, covered) in valid.iter().enumerate() {
                 if *covered {
                     continue;
                 }
+
                 let destination = (start_y + index / tile_width) * width + start_x + index % tile_width;
                 if let (Some(pixel), Some(value)) =
                     (pixels.get_mut(destination * components..(destination + 1) * components), values.get(index * components..(index + 1) * components))
@@ -41,6 +43,7 @@ fn fill(values: &mut [f32], valid: &[bool], width: usize, height: usize, compone
     if width == 1 && height == 1 {
         return;
     }
+
     let (small_width, small_height) = (width.div_ceil(2), height.div_ceil(2));
     let mut small = vec![0.0; small_width * small_height * components];
     let mut small_valid = vec![false; small_width * small_height];
@@ -53,6 +56,7 @@ fn fill(values: &mut [f32], valid: &[bool], width: usize, height: usize, compone
                 if valid.get(child) != Some(&true) {
                     continue;
                 }
+
                 count += 1;
                 for component in 0..components {
                     if let Some(value) = small.get_mut(index * components + component) {
@@ -71,6 +75,7 @@ fn fill(values: &mut [f32], valid: &[bool], width: usize, height: usize, compone
         if *covered {
             continue;
         }
+
         let (x, y) = ((index % width) as f32 * 0.5 - 0.25, (index / width) as f32 * 0.5 - 0.25);
         let (fraction_x, fraction_y) = (x - x.floor(), y - y.floor());
         let sample = |offset_x: i32, offset_y: i32, component: usize| {

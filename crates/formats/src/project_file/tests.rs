@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use texturecraft_core::{BakedMap, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
+use texturecraft_core::{BakedMap, Channel, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
 
 use super::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_read_probe;
 
 struct Sample {
     pf: ProjectFile,
@@ -30,8 +33,10 @@ fn sample() -> Sample {
     let pf = ProjectFile {
         project: p,
         pixels,
+        stroke_replay: None,
         baked: [(0, baked)].into(),
         mesh: Some(("glb".into(), vec![1, 2, 3, 4, 5])),
+        mesh_uvs: None,
         high_poly: vec![("b_high.obj".into(), vec![7; 9]), ("a_high.ply".into(), vec![6])],
         cage: Some(("cage.obj".into(), vec![5, 5])),
         bake_paint: [((0, texturecraft_core::BakePaintTarget::Skew), BakePaintData { width: 3, height: 2, values: vec![0.0, 0.25, 0.5, 0.75, 1.0, 0.125] })]
@@ -55,6 +60,7 @@ fn assert_same(a: &ProjectFile, b: &ProjectFile) {
     }
     assert_eq!(a.baked, b.baked);
     assert_eq!(a.mesh, b.mesh);
+    assert_eq!(a.mesh_uvs, b.mesh_uvs);
     assert_eq!((&a.high_poly, &a.cage), (&b.high_poly, &b.cage), "bake meshes keep their order");
     assert_eq!(a.bake_paint, b.bake_paint);
     assert_eq!(a.thumbnail, b.thumbnail);
@@ -83,6 +89,32 @@ fn round_trip_is_identical_and_deterministic() {
 }
 
 #[test]
+fn large_stroke_replay_is_saved_with_the_raster() {
+    let mut project = sample().pf;
+    const REPLAY_BYTES: usize = (32 << 20) + 1;
+    project.stroke_replay = Some(StrokeReplayData::snapshot(|| Ok(vec![1; REPLAY_BYTES])));
+
+    let saved = save_project_bytes(&project).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+
+    assert_same(&project, &reopened);
+    assert!(reopened.warnings.is_empty());
+    let restored = reopened.stroke_replay.unwrap();
+    let bytes = restored.bytes().unwrap();
+    assert_eq!(bytes.len(), REPLAY_BYTES);
+    assert!(bytes.iter().all(|&byte| byte == 1));
+}
+
+#[test]
+fn shared_project_schema_round_trips_the_app_document() {
+    let project = sample().pf.project;
+    let original = serde_json::to_value(&project).unwrap();
+    let document: craft::tcraft::ProjectDocument = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(document.format_version, project.format_version);
+    assert_eq!(serde_json::to_value(document).unwrap(), original);
+}
+
+#[test]
 fn legacy_bakes_load_as_is_without_layout_conversion() {
     let mut sample = sample();
     sample.pf.project.format_version = 1;
@@ -95,11 +127,65 @@ fn legacy_bakes_load_as_is_without_layout_conversion() {
     sample.pf.baked.insert(0, BakedMaps { resolution: 32, maps: [(BakedMap::AmbientOcclusion, Arc::new(pixels))].into() });
 
     let loaded = load_project_bytes(&save_project_bytes(&sample.pf).unwrap()).unwrap();
-    assert_eq!(loaded.project.format_version, FORMAT_VERSION);
+    assert_eq!(loaded.project.format_version, TANGENT_BENT_NORMAL_VERSION);
     assert_eq!(loaded.baked, sample.pf.baked, "old bake pixels are accepted without preserving their former layout");
     assert_eq!(loaded.bake_paint, sample.pf.bake_paint, "correction paint remains in the working layout");
     let reopened = load_project_bytes(&save_project_bytes(&loaded).unwrap()).unwrap();
     assert_same(&loaded, &reopened);
+}
+
+#[test]
+fn a_bent_normal_declared_without_pixels_in_an_older_project_is_dropped_and_reported() {
+    let mut sample = sample();
+    sample.pf.project.texture_sets[0].baked.insert(BakedMap::BentNormal);
+    assert!(!sample.pf.baked[&0].maps.contains_key(&BakedMap::BentNormal));
+    sample.pf.project.format_version = TANGENT_BENT_NORMAL_VERSION - 1;
+    let older = load_project_bytes(&save_project_bytes(&sample.pf).unwrap()).unwrap();
+    assert!(!older.project.texture_sets[0].baked.contains(&BakedMap::BentNormal));
+    assert_eq!(older.warnings.len(), 1, "{:?}", older.warnings);
+    assert!(older.warnings[0].contains("\"A\""), "{}", older.warnings[0]);
+}
+
+#[test]
+fn a_bent_normal_with_pixels_but_no_declaration_in_an_older_project_is_dropped_and_reported() {
+    let mut sample = sample();
+    let bent = Arc::new([0.5, 1.0, 0.5].repeat(16 * 16));
+    sample.pf.baked.get_mut(&0).unwrap().maps.insert(BakedMap::BentNormal, bent);
+    assert!(!sample.pf.project.texture_sets[0].baked.contains(&BakedMap::BentNormal));
+    sample.pf.project.format_version = TANGENT_BENT_NORMAL_VERSION - 1;
+    let older = load_project_bytes(&save_project_bytes(&sample.pf).unwrap()).unwrap();
+    assert!(!older.baked[&0].maps.contains_key(&BakedMap::BentNormal));
+    assert_eq!(older.warnings.len(), 1, "{:?}", older.warnings);
+    assert!(older.warnings[0].contains("\"A\""), "{}", older.warnings[0]);
+}
+
+#[test]
+fn world_space_bent_normals_of_older_projects_are_dropped_for_a_rebake() {
+    let mut sample = sample();
+    let bent = Arc::new([0.5, 1.0, 0.5].repeat(16 * 16));
+    sample.pf.baked.get_mut(&0).unwrap().maps.insert(BakedMap::BentNormal, bent);
+    sample.pf.project.texture_sets[0].baked.insert(BakedMap::BentNormal);
+
+    // A current project keeps its tangent-space bent normals
+    let current = load_project_bytes(&save_project_bytes(&sample.pf).unwrap()).unwrap();
+    assert!(current.warnings.is_empty(), "{:?}", current.warnings);
+    assert_same(&sample.pf, &current);
+
+    // One saved before tangent space held world vectors: they go, the other maps stay
+    sample.pf.project.format_version = TANGENT_BENT_NORMAL_VERSION - 1;
+    let older = load_project_bytes(&save_project_bytes(&sample.pf).unwrap()).unwrap();
+    assert_eq!(older.warnings.len(), 1, "{:?}", older.warnings);
+    assert!(older.warnings[0].contains("\"A\"") && older.warnings[0].contains("Bent Normals"), "{}", older.warnings[0]);
+    let maps = &older.baked[&0].maps;
+    assert!(!maps.contains_key(&BakedMap::BentNormal));
+    assert!(maps.contains_key(&BakedMap::AmbientOcclusion) && maps.contains_key(&BakedMap::Normal));
+    assert!(!older.project.texture_sets[0].baked.contains(&BakedMap::BentNormal));
+    assert_eq!(older.project.texture_sets[0].bake, sample.pf.project.texture_sets[0].bake, "the bake settings stay for the re-bake");
+
+    // Saved again, the project is current and opens without the warning
+    let reopened = load_project_bytes(&save_project_bytes(&older).unwrap()).unwrap();
+    assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+    assert_same(&older, &reopened);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -163,6 +249,24 @@ fn tile_bin(res: u32, comps: usize, tiles: &[(u32, u32)]) -> Vec<u8> {
         b.extend(vec![7u8; TILE_AREA * comps * 2]);
     }
     b
+}
+
+#[test]
+fn an_unreadable_stroke_replay_member_preserves_raster_paint() {
+    let paint = sample().paint;
+    let raster_name = format!("pixels/layer_{}_baseColor.bin", paint.0);
+    let mut bytes = zip_with(&[(STROKE_REPLAY_ENTRY, b"optional replay data".to_vec()), (&raster_name, tile_bin(128, 4, &[(1, 1)]))]);
+    let replay_offset = {
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        usize::try_from(zip.by_name(STROKE_REPLAY_ENTRY).unwrap().data_start().unwrap()).unwrap()
+    };
+    bytes[replay_offset] ^= 0xff;
+
+    let loaded = load_project_bytes(&bytes).unwrap();
+
+    assert!(loaded.stroke_replay.is_none());
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("raster paint")));
+    assert_eq!(loaded.pixels.layer(paint, Channel::BaseColor).unwrap().get(64, 64), [0x0707; 4]);
 }
 
 #[test]
@@ -264,6 +368,11 @@ fn big_sample() -> ProjectFile {
     s.pf.baked.insert(1, BakedMaps { resolution: r as u32, maps });
     s.pf.mesh = Some(("obj".into(), noise(5000).iter().map(|v| (v * 200.0) as u8).collect()));
     s.pf
+}
+
+/// Load `bytes` with a project open limit of `limit_bytes`.
+fn load_capped(bytes: &[u8], limit_bytes: u64) -> Result<ProjectFile> {
+    load_with_budget(Cursor::new(bytes), LoadBudget::new(limit_bytes), &|| Ok(Cursor::new(bytes)))
 }
 
 fn serial_bytes(pf: &ProjectFile) -> Vec<u8> {
@@ -499,6 +608,7 @@ fn a_failing_entry_is_an_error_not_a_hang() {
                     if i == fail_at {
                         return Err(std::io::Error::other("boom"));
                     }
+
                     if i == 5 && fail_at == 9 {
                         panic!("worker panic");
                     }
@@ -687,9 +797,9 @@ fn project_open_limit_counts_every_loaded_entry_kind() {
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
         let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-        let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-        let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
-        let raised_limit = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes + 1)).unwrap();
+        let accepted = load_capped(&bytes, total_bytes).unwrap();
+        let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
+        let raised_limit = load_capped(&bytes, total_bytes + 1).unwrap();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{name}: {error}");
         assert!(error.to_string().contains(&format!("{} bytes", total_bytes - 1)), "{name}: {error}");
@@ -704,11 +814,129 @@ fn project_open_limit_is_shared_across_the_whole_archive() {
     let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-    let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-    let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
+    let accepted = load_capped(&bytes, total_bytes).unwrap();
+    let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
 
     assert_same(&project, &accepted);
     assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_load_the_same_project_from_a_file_as_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let project = big_sample();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
+    save_project(&path, &project).unwrap();
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let load = |workers, pending_bytes| {
+        let worker_bytes = AtomicUsize::new(0);
+        let open_worker = || Ok(worker_read_probe::WorkerReadProbe::new(file.open_worker()?, &worker_bytes));
+        let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES).unwrap();
+        let loaded = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, workers, pending_bytes).unwrap();
+
+        (loaded, worker_bytes.load(Ordering::Relaxed))
+    };
+
+    let (one, serial_worker_bytes) = load(1, load_threads::MAX_PENDING_BYTES);
+    let (four, parallel_worker_bytes) = load(4, load_threads::MAX_PENDING_BYTES);
+    let (four_across_windows, window_worker_bytes) = load(4, 1 << 20);
+
+    assert_eq!(serial_worker_bytes, 0);
+    assert!(parallel_worker_bytes > 0 && window_worker_bytes > 0);
+    assert_same(&project, &one);
+    assert_same(&one, &four);
+    assert_same(&one, &four_across_windows);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_report_the_first_error_in_archive_order() {
+    let layer = format!("pixels/layer_{}_baseColor.bin", sample().paint.0);
+    let bytes = zip_with(&[
+        ("baked/0_ambientOcclusion.bin", [header(16, 16, 1, 0), vec![0; 16 * 16 * 4]].concat()),
+        (&layer, tile_bin(128, 4, &[(0, 0)])),
+        // Differs in size from the first map: an error only when applied after it
+        ("baked/0_curvature.bin", [header(32, 32, 1, 0), vec![0; 32 * 32 * 4]].concat()),
+        // Fails while reading, on whichever thread gets it first
+        ("pixels/layer_x_baseColor.bin", Vec::new()),
+    ]);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+    let load = |workers| {
+        load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &|| Ok(Cursor::new(&bytes[..])), workers, load_threads::MAX_PENDING_BYTES)
+            .unwrap_err()
+            .to_string()
+    };
+
+    let one = load(1);
+
+    assert!(one.contains("differ in size"), "{one}");
+    assert_eq!(load(4), one);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_failed_window_does_not_start_workers_for_later_payloads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cage_bytes = 4096;
+    let bytes =
+        zip_with(&[("pixels/layer_bad_baseColor.bin", vec![0; cage_bytes]), ("cage/first.obj", vec![1; cage_bytes]), ("cage/second.obj", vec![2; cage_bytes])]);
+    let archive = open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES).unwrap();
+    let opens = AtomicUsize::new(0);
+    let open_worker = || {
+        opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Cursor::new(&bytes[..]))
+    };
+
+    let error = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, 4, cage_bytes as u64 - 1).unwrap_err();
+
+    assert!(error.to_string().contains("bad entry name"), "{error}");
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_project_growing_after_the_reader_samples_its_length_reports_the_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
+    let contents = serial_bytes(&sample().pf);
+    std::fs::write(&path, []).unwrap();
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    std::fs::write(&path, contents).unwrap();
+
+    let error = load_open_project(&path, &file).unwrap_err();
+
+    assert!(matches!(error, FormatError::Invalid(ref message) if message.contains("changed while it was read")), "{error}");
+    assert_same(&sample().pf, &load_project(&path).unwrap());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_view_failures_fall_back_to_the_original_archive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let project = sample().pf;
+    let bytes = serial_bytes(&project);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+
+    for failed_opens in [1, usize::MAX] {
+        let attempts = AtomicUsize::new(0);
+        let open_worker = || {
+            if attempts.fetch_add(1, Ordering::Relaxed) < failed_opens {
+                return Err(std::io::Error::other("could not open a worker view"));
+            }
+
+            Ok(Cursor::new(&bytes[..]))
+        };
+        let loaded = load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open_worker, 4, load_threads::MAX_PENDING_BYTES).unwrap();
+
+        assert!(attempts.load(Ordering::Relaxed) > 0);
+        assert_same(&project, &loaded);
+        assert!(loaded.warnings.is_empty());
+    }
 }
 
 #[test]
@@ -717,10 +945,27 @@ fn entry_reads_stop_at_the_smaller_of_the_entry_and_project_limits() {
         let mut reader = Cursor::new(vec![1; 1000]);
         let mut budget = LoadBudget::new(project_limit);
 
-        let error = read_all(&mut reader, entry_limit, &mut budget, "resource").unwrap_err();
+        let read = read_all(&mut reader, entry_limit, &budget, "resource");
+        let error = charge(&mut budget, read).unwrap_err();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
         assert_eq!(reader.position(), expected_read);
+    }
+}
+
+#[test]
+fn an_entry_over_its_cap_reports_the_same_limit_from_a_worker_budget_snapshot() {
+    let entry_cap = 8;
+    for remaining_bytes in [entry_cap - 3, entry_cap] {
+        let error = |snapshot: &LoadBudget| {
+            let read = read_all(&mut Cursor::new(vec![1; 1000]), entry_cap, snapshot, "thumbnail.png");
+            charge(&mut LoadBudget::new(remaining_bytes), read).unwrap_err().to_string()
+        };
+
+        let one_pass = error(&LoadBudget::new(remaining_bytes));
+
+        assert_eq!(error(&LoadBudget::new(100)), one_pass);
+        assert!(one_pass.contains("Max project size on open"), "{one_pass}");
     }
 }
 
@@ -729,7 +974,8 @@ fn oversized_baked_data_is_rejected_before_reading_its_payload() {
     let mut reader = Cursor::new(header(16, 16, 1, 0));
     let mut budget = LoadBudget::new(BIN_HEADER_BYTES as u64 + 16 * 16 * 4 - 1);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(matches!(error, FormatError::TooLarge(_)), "the size guard must run before the truncated read: {error}");
     assert_eq!(reader.position(), BIN_HEADER_BYTES as u64);
@@ -773,6 +1019,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     writer.write_all(&vec![0; 1 << 20]).unwrap();
     let mut bytes = writer.finish().unwrap().into_inner();
     let directory = ZipArchive::new(Cursor::new(&bytes)).unwrap().central_directory_start() as usize;
+
     // The central header stores the uncompressed size at byte 24
     bytes.get_mut(directory + 24..directory + 28).unwrap().copy_from_slice(&1u32.to_le_bytes());
     let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -780,7 +1027,8 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     let mut entry = archive.by_index(0).unwrap();
     let mut budget = LoadBudget::new(1024);
 
-    let error = read_all(&mut entry, MAX_RESOURCE, &mut budget, "resource").unwrap_err();
+    let read = read_all(&mut entry, u64::MAX, &budget, "resource");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(
         matches!(error, FormatError::TooLarge(_)) || error.to_string().contains("larger than its declared uncompressed size"),
@@ -793,7 +1041,8 @@ fn baked_dimensions_must_match_the_entry_before_reserving_payload_bytes() {
     let mut reader = Cursor::new(header(1024, 1024, 3, 0));
     let mut budget = LoadBudget::new(16 << 20);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(error.to_string().contains("24 bytes for a 1024×1024×3 map"), "{error}");
     assert_eq!(budget.remaining(), (16 << 20) - BIN_HEADER_BYTES as u64);
@@ -803,13 +1052,18 @@ fn baked_dimensions_must_match_the_entry_before_reserving_payload_bytes() {
 #[test]
 fn streamed_float_chunks_preserve_bits_across_the_chunk_boundary() {
     let values: Vec<u32> = (0..BAKED_CHUNK + 3).map(|index| (index as u32).wrapping_mul(0x9e3779b9)).collect();
-    let bytes: Vec<u8> = values.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+    let mut bytes = header(values.len() as u32, 1, 1, 0);
+    bytes.extend(values.iter().flat_map(|bits| bits.to_le_bytes()));
+    let declared = bytes.len() as u64;
     let mut reader = Cursor::new(bytes);
+    let mut budget = LoadBudget::new(declared);
 
-    let decoded = read_f32s(&mut reader, values.len(), "baked map").unwrap();
+    let read = read_baked(&mut reader, declared, 1, &budget, "baked map");
+    let (_, _, decoded) = charge(&mut budget, read).unwrap();
 
     assert_eq!(decoded.into_iter().map(f32::to_bits).collect::<Vec<_>>(), values);
-    assert_eq!(reader.position(), (values.len() * 4) as u64);
+    assert_eq!(reader.position(), declared);
+    assert_eq!(budget.remaining(), 0);
 }
 
 #[test]
@@ -818,43 +1072,117 @@ fn archive_indexing_does_not_scan_large_payloads_and_rejects_large_metadata() {
     writer.start_file("resource", SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
     writer.write_all(&vec![7; 1 << 20]).unwrap();
     let bytes = writer.finish().unwrap().into_inner();
-    let metadata_only = Cell::new(true);
 
-    let mut archive = open_archive(Cursor::new(bytes), &metadata_only, 4096).unwrap();
+    let mut archive = open_archive(Cursor::new(bytes), 4096).unwrap();
     let mut first_byte = [0; 1];
     archive.by_index(0).unwrap().read_exact(&mut first_byte).unwrap();
 
     assert_eq!(first_byte, [7]);
-    assert!(!metadata_only.get());
 
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     writer.start_file("a".repeat(5000), SimpleFileOptions::default()).unwrap();
     writer.write_all(&[7]).unwrap();
     let bytes = writer.finish().unwrap().into_inner();
-    let metadata_only = Cell::new(true);
 
-    assert!(open_archive(Cursor::new(bytes), &metadata_only, 4096).is_err());
-    assert!(metadata_only.get(), "failed indexing must not enable payload access");
+    assert!(open_archive(Cursor::new(bytes), 4096).is_err());
 }
 
 #[test]
-fn zip64_entry_counts_remain_supported_and_bounded() {
-    for count in [65_536, MAX_ENTRIES + 1] {
+fn zip64_entry_counts_remain_supported_without_an_entry_cap() {
+    // Above the 100 000 entries a project once allowed
+    for count in [65_536, 100_001] {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..count {
             writer.start_file(format!("e{index}"), SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
         }
         let bytes = writer.finish().unwrap().into_inner();
-        let metadata_only = Cell::new(true);
 
-        let mut archive = open_archive(Cursor::new(bytes), &metadata_only, MAX_ZIP_METADATA_BYTES).unwrap();
+        let mut archive = open_archive(Cursor::new(bytes), MAX_ZIP_METADATA_BYTES).unwrap();
         let result = check_archive(&mut archive, 0);
 
         assert_eq!(archive.len(), count);
-        if count <= MAX_ENTRIES {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(FormatError::TooLarge(_))), "{result:?}");
+        result.unwrap();
+    }
+}
+
+fn rebuilt_uvs_sample() -> ProjectFile {
+    let mut project_file = sample().pf;
+    project_file.project.mesh_rebuild_uvs = true;
+    project_file.mesh_uvs = Some(vec![Vec2::new(0.25, 0.75), Vec2::new(1.0, 0.0), Vec2::new(0.5, 0.125)]);
+    project_file
+}
+
+#[test]
+fn a_saved_uv_layout_round_trips_in_format_4() {
+    const ADDITIONAL_CORNERS: usize = 3000;
+
+    let mut project_file = rebuilt_uvs_sample();
+    let layout = project_file.mesh_uvs.as_mut().unwrap();
+
+    // Exercise full batches and a partial final batch with distinct UVs
+    layout.extend((0..ADDITIONAL_CORNERS).map(|corner| Vec2::new(corner as f32 / ADDITIONAL_CORNERS as f32, 0.5)));
+
+    let loaded = load_project_bytes(&save_project_bytes(&project_file).unwrap()).unwrap();
+
+    assert_eq!(loaded.mesh_uvs, project_file.mesh_uvs);
+    assert_eq!(loaded.project.format_version, REBUILT_MESH_UVS_VERSION);
+}
+
+#[test]
+fn a_saved_uv_layout_requires_format_4_and_the_rebuild_setting() {
+    let project_file = rebuilt_uvs_sample();
+    let older_version = edit_project_json(&project_file, |json| json["format_version"] = TANGENT_BENT_NORMAL_VERSION.into());
+    let disabled_rebuild = edit_project_json(&project_file, |json| json["mesh_rebuild_uvs"] = false.into());
+
+    for archive in [older_version, disabled_rebuild] {
+        let error = load_project_bytes(&archive).map(|_| ()).expect_err("the archive has inconsistent UV layout metadata");
+
+        assert!(error.to_string().contains(UV_LAYOUT_ENTRY), "{error}");
+    }
+}
+
+#[test]
+fn a_rebuilt_project_cannot_be_saved_without_its_layout() {
+    let mut project_file = rebuilt_uvs_sample();
+    project_file.mesh_uvs = None;
+
+    let error = save_project_bytes(&project_file).map(|_| ()).expect_err("the snapshot is missing the rebuilt UV layout");
+
+    assert!(error.to_string().contains(UV_LAYOUT_ENTRY), "{error}");
+}
+
+#[test]
+fn rebuilt_uvs_without_a_valid_saved_layout_are_refused() {
+    let project_file = rebuilt_uvs_sample();
+    let without_layout = edit_archive(&project_file, |name, _| {
+        if name == UV_LAYOUT_ENTRY {
+            *name = "ignored.bin".into();
         }
+    });
+    let edited_layout = |edit: fn(&mut Vec<u8>)| {
+        edit_archive(&project_file, |name, data| {
+            if name == UV_LAYOUT_ENTRY {
+                edit(data);
+            }
+        })
+    };
+    let truncated = edited_layout(|data| data.truncate(data.len() - 1));
+    let trailing_bytes = edited_layout(|data| data.push(0));
+    let short_header = edited_layout(|data| data.truncate(8));
+    let wrong_count = edited_layout(|data| data[8] = 9);
+    let non_finite = edited_layout(|data| data[12..16].copy_from_slice(&f32::NAN.to_le_bytes()));
+    let bad_magic = edited_layout(|data| data[0] = b'X');
+
+    for (case, bytes) in [
+        ("missing", without_layout),
+        ("truncated", truncated),
+        ("trailing bytes", trailing_bytes),
+        ("short header", short_header),
+        ("wrong count", wrong_count),
+        ("non-finite", non_finite),
+        ("bad magic", bad_magic),
+    ] {
+        let error = load_project_bytes(&bytes).unwrap_err();
+        assert!(!is_guard_error(&error), "{case}: {error}");
     }
 }

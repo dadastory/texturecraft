@@ -39,6 +39,7 @@ pub(super) fn restore_unchecked(output: &mut BakeOutput, previous: &BakedMaps, e
     if excluded_tiles.is_empty() {
         return Ok(());
     }
+
     let size = (output.resolution, output.height);
     for map in previous.maps.keys() {
         if selected.contains(map) || output.maps.contains_key(map) || (previous.resolution == size.0 && previous.height(*map) == size.1) {

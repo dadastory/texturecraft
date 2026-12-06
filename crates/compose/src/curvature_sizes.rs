@@ -1,16 +1,24 @@
 //! The baked curvature map at the detail sizes of curvature generators, built once per map and layout.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use rayon::prelude::*;
-use texturecraft_core::{BakedMap, BlockScales, CurvatureDetail};
+use texturecraft_core::{BakedMap, BlockScales};
 use texturecraft_texel::dilate::{DilationMap, NONE};
 
+use crate::cache_budget::{CacheLedger, Evict};
 use crate::curvature_size_level::{CurvatureSizeLevel, DEVIATION_SCALE};
 use crate::eval::{BLUR_BOX_PASSES, Inputs, blur};
 
-/// The curvature map padded past its UV islands and blurred at each size of [`CurvatureDetail::SIZES`] after the first.
+mod curvature_cache_entry;
+
+use curvature_cache_entry::CurvatureCacheEntry;
+
+/// The blur radius of each level in texels at 2K: the detail sizes of [`texturecraft_core::CurvatureDetail::SIZES`] after the first, then wider ones the wear generators' edges smoothness reaches
+pub const LEVEL_RADII: [f32; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+
+/// The curvature map padded past its UV islands and blurred at each radius of [`LEVEL_RADII`]
 pub struct CurvatureSizes {
     /// One per blurred size, built once a generator gives that size a weight above 0.
     pub levels: Vec<Option<Arc<CurvatureSizeLevel>>>,
@@ -19,19 +27,17 @@ pub struct CurvatureSizes {
 /// The bake map size, its UV tile block and the working texture size a cache entry was built for.
 type CacheKey = ((u32, u32), (u32, u32), (u32, u32));
 
-/// Built sizes by the curvature data they come from, their layout and the tiles' scales.
-type CacheEntry = (Weak<Vec<f32>>, CacheKey, BlockScales, Arc<CurvatureSizes>);
-
-static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
-
-// Undo snapshots keep old maps alive; their derived levels must not grow with the history
-const CACHE_BYTES: usize = 256 << 20;
-const CACHE_MAPS: usize = 16;
+/// The cached sizes, most recently used last; the cache ledger evicts them
+static CACHE: LazyLock<Arc<Mutex<Vec<CurvatureCacheEntry>>>> = LazyLock::new(Arc::default);
 
 impl CurvatureSizes {
     /// The sizes of the texture set `inp` composites, holding at least those `needed` marks (one flag per blurred size); None without a baked curvature map or a needed size.
     pub fn of(inp: &Inputs, needed: &[bool]) -> Option<Arc<CurvatureSizes>> {
-        let curvature = inp.baked.maps.get(&BakedMap::Curvature)?;
+        CurvatureSizes::of_map(inp, inp.baked.maps.get(&BakedMap::Curvature)?, needed)
+    }
+
+    /// The sizes of `curvature`, a map in the baked curvature map's layout (the baked map or one derived from it)
+    pub fn of_map(inp: &Inputs, curvature: &Arc<Vec<f32>>, needed: &[bool]) -> Option<Arc<CurvatureSizes>> {
         let (width, height) = (inp.baked.resolution, inp.baked.height(BakedMap::Curvature));
         if !needed.contains(&true) || width == 0 || height == 0 {
             return None;
@@ -45,10 +51,11 @@ impl CurvatureSizes {
             return Some(sizes.clone());
         }
 
-        // Built without the cache locked: the build runs parallel work, and a thread waiting on it may composite a tile that asks the cache again
+        // Release the cache lock before parallel work can reenter it
         let covered = covered_texels(inp, (width, height));
         let sizes = CurvatureSizes::build(curvature, (width, height), &covered, block, needed, built.as_deref());
-        Some(store(curvature, key, &inp.block_scales, sizes))
+
+        Some(store(curvature, key, &inp.block_scales, sizes, crate::cache_budget::ledger()))
     }
 
     /// Whether every size `needed` marks is built.
@@ -70,14 +77,14 @@ impl CurvatureSizes {
             padding.src.par_iter().map(|&source| if source == NONE { 0.0 } else { curvature.get(source as usize).copied().unwrap_or(0.5) - 0.5 }).collect();
         let (block_width, block_height) = (block.0.max(1).min(width), block.1.max(1).min(height));
 
-        let levels = CurvatureDetail::SIZES
+        let levels = LEVEL_RADII
             .iter()
-            .skip(1)
             .enumerate()
             .map(|(level, size)| {
                 if let Some(existing) = built.and_then(|sizes| sizes.levels.get(level)).and_then(Option::clone) {
                     return Some(existing);
                 }
+
                 if !needed.get(level).copied().unwrap_or(false) {
                     return None;
                 }
@@ -85,6 +92,7 @@ impl CurvatureSizes {
                 // Sizes are texels at 2K; a blur this wide holds nothing finer than half its radius, so it is stored that much coarser
                 let radius = (size * block_width as f32 / 2048.0).round().max(1.0) as u32;
                 let mut step = (radius / 2).max(1).next_power_of_two();
+
                 // A coarse cell must not average curvature from different UV tiles
                 while !block_width.is_multiple_of(step) || !block_height.is_multiple_of(step) {
                     step /= 2;
@@ -106,52 +114,52 @@ impl CurvatureSizes {
 
 /// The cached sizes of `curvature` for layout `key` and tile `scales`, if any
 fn cached(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> Option<Arc<CurvatureSizes>> {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.retain(|(source, ..)| source.strong_count() > 0);
-    let index = cache.iter().position(|entry| is_entry_for(entry, curvature, key, scales))?;
-    let entry = cache.remove(index);
-    let sizes = entry.3.clone();
-    cache.push(entry);
-    Some(sizes)
+    let (found, stale) = {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale: Vec<_> = cache.extract_if(.., |entry| entry.source.strong_count() == 0).collect();
+        let found = cache.iter().find(|entry| is_entry_for(entry, curvature, key, scales)).map(|entry| {
+            entry.ticket.touch();
+            entry.sizes.clone()
+        });
+        (found, stale)
+    };
+    drop(stale);
+    found
 }
 
-/// Cache `sizes`, merging any levels another thread stored meanwhile
-fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: CurvatureSizes) -> Arc<CurvatureSizes> {
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let sizes = if let Some((.., cached_sizes)) = cache.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
-        let levels = cached_sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect();
-        CurvatureSizes { levels }
-    } else {
-        sizes
-    };
+/// Cache `sizes`, merging any levels another thread stored meanwhile, counted in `ledger`
+fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: CurvatureSizes, ledger: &Arc<CacheLedger>) -> Arc<CurvatureSizes> {
+    // Undo snapshots keep old maps alive; the ledger evicts their derived levels when memory gets tight
+    let owner: Weak<dyn Evict> = Arc::downgrade(&*CACHE) as Weak<dyn Evict>;
 
-    // One layout per curvature map, with the most recently used map at the end
-    cache.retain(|(source, ..)| source.strong_count() > 0 && !std::ptr::eq(source.as_ptr(), Arc::as_ptr(curvature)));
-    let sizes = Arc::new(sizes);
-    cache.push((Arc::downgrade(curvature), key, scales.clone(), sizes.clone()));
-    trim_cache(&mut cache, CACHE_BYTES);
+    // Merged and published under one lock: a worker storing other levels meanwhile keeps them
+    let (sizes, replaced) = {
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let replaced: Vec<_> = cache.extract_if(.., |entry| entry.source.strong_count() == 0 || is_entry_for(entry, curvature, key, scales)).collect();
+        let merged = match replaced.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
+            Some(entry) => CurvatureSizes { levels: entry.sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect() },
+            None => sizes,
+        };
+        let sizes = Arc::new(merged);
+
+        // Keep layout variants so thumbnails and the viewport reuse their own levels
+        let ticket = ledger.register(owner, sizes_bytes(&sizes));
+        cache.push(CurvatureCacheEntry { source: Arc::downgrade(curvature), key, scales: scales.clone(), sizes: sizes.clone(), ticket });
+        (sizes, replaced)
+    };
+    drop(replaced);
+    ledger.trim();
     sizes
 }
 
-/// Evict the least recently used maps, retaining the newest even if it alone exceeds the budget
-fn trim_cache(cache: &mut Vec<CacheEntry>, budget: usize) {
-    // Keeping the newest prevents a large atlas from rebuilding its levels for every tile
-    let mut bytes = 0usize;
-    let mut keep = 0;
-    for (.., sizes) in cache.iter().rev() {
-        let size = sizes.levels.iter().flatten().map(|level| level.deviation.len().saturating_mul(size_of::<i16>())).fold(0usize, usize::saturating_add);
-        bytes = bytes.saturating_add(size);
-        if keep > 0 && (bytes > budget || keep == CACHE_MAPS) {
-            break;
-        }
-        keep += 1;
-    }
-    cache.drain(..cache.len() - keep);
+/// The bytes the levels of `sizes` hold
+fn sizes_bytes(sizes: &CurvatureSizes) -> usize {
+    sizes.levels.iter().flatten().map(|level| level.deviation.len().saturating_mul(size_of::<i16>())).fold(0usize, usize::saturating_add)
 }
 
 /// Whether cache `entry` holds the sizes of `curvature` for layout `key` and tile `scales`.
-fn is_entry_for((source, cached_key, cached_scales, _): &CacheEntry, curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> bool {
-    source.upgrade().is_some_and(|data| Arc::ptr_eq(&data, curvature)) && *cached_key == key && cached_scales == scales
+fn is_entry_for(entry: &CurvatureCacheEntry, curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> bool {
+    entry.source.upgrade().is_some_and(|data| Arc::ptr_eq(&data, curvature)) && entry.key == key && entry.scales == *scales
 }
 
 /// The bake atlas texels (`width × height`) overlapped by covered working texels of `inp`
@@ -247,6 +255,8 @@ fn coarsen(data: &[f32], (width, height): (u32, u32), step: u32, block: (u32, u3
 
 #[cfg(test)]
 mod tests {
+    use texturecraft_core::CurvatureDetail;
+
     use super::*;
 
     #[test]
@@ -338,38 +348,49 @@ mod tests {
 
     #[test]
     fn unused_maps_are_evicted_even_while_undo_keeps_the_sources_alive() {
-        let sources: Vec<_> = (0..=CACHE_MAPS).map(|_| Arc::new(vec![0.5; 16])).collect();
+        let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        const MAPS_IN_BUDGET: usize = 16;
+        let sources: Vec<_> = (0..=MAPS_IN_BUDGET).map(|_| Arc::new(vec![0.5; 16])).collect();
         let scales = BlockScales::default();
         let key = ((4, 4), (4, 4), (4, 4));
-        let sizes = store(&sources[0], key, &scales, CurvatureSizes { levels: Vec::new() });
+        let ledger = ledger(Some(MAPS_IN_BUDGET * level_sizes().0));
+        let sizes = store(&sources[0], key, &scales, level_sizes().1, &ledger);
         let first = Arc::downgrade(&sizes);
         drop(sizes);
         for source in sources.iter().skip(1) {
-            store(source, key, &scales, CurvatureSizes { levels: Vec::new() });
+            store(source, key, &scales, level_sizes().1, &ledger);
         }
 
         assert!(first.upgrade().is_none(), "undo history may retain the bake, but not an unlimited number of derived maps");
     }
 
-    #[test]
-    fn cache_budget_evicts_old_levels_but_keeps_one_large_map() {
-        let source = Arc::new(vec![0.5]);
-        let key = ((1, 1), (1, 1), (1, 1));
-        let entry = || {
-            let level = CurvatureSizeLevel { step: 1, width: 4, height: 1, block: (4, 1), deviation: vec![0; 4] };
-            let sizes = CurvatureSizes { levels: vec![Some(Arc::new(level))] };
-            (Arc::downgrade(&source), key, BlockScales::default(), Arc::new(sizes))
-        };
-        let mut cache = vec![entry(), entry(), entry()];
-        let oldest = Arc::downgrade(&cache[0].3);
-        let newest = cache[2].3.clone();
+    /// Sizes holding one small level, and the bytes they hold
+    fn level_sizes() -> (usize, CurvatureSizes) {
+        let level = CurvatureSizeLevel { step: 1, width: 4, height: 1, block: (4, 1), deviation: vec![0; 4] };
+        (4 * size_of::<i16>(), CurvatureSizes { levels: vec![Some(Arc::new(level))] })
+    }
 
-        trim_cache(&mut cache, 16);
-        assert_eq!(cache.len(), 2);
+    /// A ledger capped at `cap` bytes, on a system that tells nothing about its memory (None: nothing evicts)
+    fn ledger(cap: Option<usize>) -> Arc<CacheLedger> {
+        let ledger = CacheLedger::new(Box::new(|| crate::cache_budget::Memory { total: 0, available: 0 }));
+        ledger.set_cap_bytes(cap);
+        ledger
+    }
+
+    #[test]
+    fn the_newest_map_stays_even_when_it_alone_exceeds_the_cap() {
+        let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sources: Vec<_> = (0..3).map(|_| Arc::new(vec![0.5])).collect();
+        let key = ((1, 1), (1, 1), (1, 1));
+        let scales = BlockScales::default();
+        let ledger = ledger(Some(1));
+        let oldest = Arc::downgrade(&store(&sources[0], key, &scales, level_sizes().1, &ledger));
+        store(&sources[1], key, &scales, level_sizes().1, &ledger);
+        let newest = store(&sources[2], key, &scales, level_sizes().1, &ledger);
+
         assert!(oldest.upgrade().is_none());
-        trim_cache(&mut cache, 1);
-        assert_eq!(cache.len(), 1, "the active map must not rebuild once per composite tile");
-        assert!(Arc::ptr_eq(&cache[0].3, &newest));
+        assert_eq!(ledger.held_bytes(), level_sizes().0, "the active map must not rebuild once per composite tile");
+        assert!(Arc::ptr_eq(&cached(&sources[2], key, &scales).unwrap(), &newest));
     }
 
     #[test]
@@ -408,18 +429,52 @@ mod tests {
         }
     }
 
+    // Cache lifecycle tests must not evict each other's entries in parallel
+    static CACHE_TESTS: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn a_new_layout_replaces_the_sizes_of_the_old_one() {
+    fn alternating_layouts_reuse_their_cached_sizes() {
+        let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let curvature = Arc::new(vec![0.5; 16]);
         let scales = BlockScales::default();
-        let entries_for_curvature = || {
-            let cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.iter().filter(|(source, ..)| std::ptr::eq(source.as_ptr(), Arc::as_ptr(&curvature))).count()
-        };
+        let viewport_key = ((4, 4), (4, 4), (4, 4));
+        let thumbnail_key = ((4, 4), (4, 4), (2, 2));
+        let viewport = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() }, &ledger(None));
+        let thumbnail = store(&curvature, thumbnail_key, &scales, CurvatureSizes { levels: Vec::new() }, &ledger(None));
 
-        store(&curvature, ((4, 4), (4, 4), (4, 4)), &scales, CurvatureSizes { levels: Vec::new() });
-        store(&curvature, ((4, 4), (2, 2), (8, 8)), &scales, CurvatureSizes { levels: Vec::new() });
-        assert_eq!(entries_for_curvature(), 1, "only the latest layout of a curvature map stays cached");
+        assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &viewport), "a thumbnail must not evict the viewport layout");
+        assert!(Arc::ptr_eq(&cached(&curvature, thumbnail_key, &scales).unwrap(), &thumbnail), "both layouts stay reusable");
+        let mut set = texturecraft_core::TextureSet::new("Tiles", 0, 4);
+        set.uv_tiles = vec![1001, 1002];
+        set.tile_resolutions.insert(1002, 2);
+        let scaled = set.block_scales();
+
+        assert_ne!(scaled, scales);
+        assert!(cached(&curvature, viewport_key, &scaled).is_none(), "different tile scales cannot read the unscaled result");
+        let scaled_sizes = store(&curvature, viewport_key, &scaled, CurvatureSizes { levels: Vec::new() }, &ledger(None));
+
+        assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scaled).unwrap(), &scaled_sizes));
+        assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &viewport), "scale variants also coexist");
+        let replacement = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() }, &ledger(None));
+
+        assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &replacement));
+        assert!(Arc::ptr_eq(&cached(&curvature, thumbnail_key, &scales).unwrap(), &thumbnail), "updating one layout keeps the other");
+    }
+
+    #[test]
+    fn layout_variants_stay_within_the_byte_budget() {
+        let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        const LAYOUTS_IN_BUDGET: u32 = 16;
+        let curvature = Arc::new(vec![0.5; 16]);
+        let scales = BlockScales::default();
+        let key = |size| ((4, 4), (4, 4), (size, size));
+        let ledger = ledger(Some(LAYOUTS_IN_BUDGET as usize * level_sizes().0));
+        for size in 1..=LAYOUTS_IN_BUDGET + 1 {
+            store(&curvature, key(size), &scales, level_sizes().1, &ledger);
+        }
+
+        assert!(cached(&curvature, key(1), &scales).is_none(), "layout variants cannot grow without bound");
+        assert!(cached(&curvature, key(LAYOUTS_IN_BUDGET + 1), &scales).is_some(), "the newest layout stays cached");
     }
 
     #[test]
@@ -443,5 +498,10 @@ mod tests {
                 assert!(Arc::ptr_eq(built, earlier), "sizes already built are kept, not rebuilt");
             }
         }
+    }
+
+    #[test]
+    fn the_first_levels_are_the_detail_sizes() {
+        assert_eq!(LEVEL_RADII[..CurvatureDetail::BLURRED_SIZES], CurvatureDetail::SIZES[1..]);
     }
 }

@@ -6,4 +6,7 @@ pub enum BakeError {
     Invalid(String),
     #[error("ray tracer: {0}")]
     Tracer(String),
+    /// A map larger than the memory that can be had for it
+    #[error("{0}")]
+    OutOfMemory(String),
 }

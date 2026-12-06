@@ -41,7 +41,7 @@ pub struct Profiler {
     pub logic_ms: f32,
     paint: Option<PaintTest>,
     /// The scripted stroke ended in the frame being built.
-    stroke_end: bool,
+    pub(super) stroke_end: bool,
 }
 
 /// A stroke from `from` to `to` (viewport pixels) over `frames` frames.
@@ -126,11 +126,10 @@ pub fn drive(app: &mut TextureCraftApp, ctx: &egui::Context) {
     } else if i < frames {
         s.continue_stroke(p, 1.0);
     } else {
-        if let Err(e) = s.end_stroke() {
+        if let Err(e) = app.release_paint(ctx, crate::paint_release::AfterPaintCommit::Scripted) {
             log::warn!("paint test: {e}");
         }
         app.profiler.paint = None;
-        app.profiler.stroke_end = true;
     }
     ctx.request_repaint();
 }

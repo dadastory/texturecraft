@@ -4,8 +4,9 @@
 //!
 //! Methods: the app's `ping`, `command.run {id, params?}`, `command.list {filter?}`,
 //! `session.inspect`, plus `command.batch {steps}`, `project.open {path}`,
-//! `project.save {path?}`, `mesh.import {path, resolution?, name?}`, `mesh.reimport {path?,
-//! preserveStrokes?}`, `mesh.export {path, format?}`, `bake.mesh.add {path, cage?}`,
+//! `project.save {path?}`, `mesh.import {path, resolution?, name?}`,
+//! `mesh.reimport {path?, preserveStrokes?}`, `mesh.export {path, format?, recomputeNormals?}`,
+//! `bake.mesh.add {path, cage?}`,
 //! `resource.import {path}`, `material.save {path, layer?, name?}`, `material.load {path}`
 //! (workspace-scoped versions of the engine commands),
 //! `textures.export {dir, …}`, `render {view?, width?, height?, yaw?, pitch?}` (PNG base64, the
@@ -24,6 +25,9 @@ use crate::security::{
     AUTH_TIMEOUT, AuthDeadline, ConnectionLimiter, LineRead, MAX_BATCH_STEPS, MAX_CONNECTIONS, MAX_REQUEST_BYTES, read_bounded_line, token_matches,
 };
 use crate::{AutomationError, Headless, bad};
+
+/// How long a TCP connection may stay silent between requests before the server closes it (10 minutes)
+const MCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 pub const METHODS: &[&str] = &[
     "ping",
@@ -88,13 +92,14 @@ impl Headless {
                 if steps.len() > MAX_BATCH_STEPS {
                     return Err(bad(format!("at most {MAX_BATCH_STEPS} steps per batch")));
                 }
+
                 Ok(self.batch(steps))
             }
             "project.open" => self.open(required(p, "path")?),
             "project.save" => self.save(str_of(p, "path")),
             "mesh.import" => self.import_mesh(required(p, "path")?, u32_of(p, "resolution")?, str_of(p, "name")),
             "mesh.reimport" => self.reimport_mesh(str_of(p, "path"), bool_of(p, "preserveStrokes")?),
-            "mesh.export" => self.export_mesh(required(p, "path")?, str_of(p, "format")),
+            "mesh.export" => self.export_mesh(required(p, "path")?, str_of(p, "format"), bool_of(p, "recomputeNormals")?),
             "bake.mesh.add" => self.add_bake_mesh(required(p, "path")?, bool_of(p, "cage")?),
             "resource.import" => self.import_resource(required(p, "path")?),
             "material.save" => self.material_save(p),
@@ -122,8 +127,9 @@ impl Headless {
     }
 }
 
-/// Answer one request line. A panic inside a command becomes an error reply (edits run on a
-/// snapshot, so the session stays consistent).
+/// Answer one request line. A panic inside a command becomes an error reply. `Session::edit`
+/// rolls the document back on unwind, but work outside it (scripted strokes) and other session
+/// state, such as the selection or tool, is not rolled back.
 pub fn respond(h: &Mutex<Headless>, line: &str) -> Value {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -133,6 +139,7 @@ pub fn respond(h: &Mutex<Headless>, line: &str) -> Value {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return json!({"id": id, "ok": false, "error": "`method` is required"});
     };
+
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.lock().unwrap_or_else(PoisonError::into_inner).handle(method, &params)))
         .unwrap_or_else(|_| Err(AutomationError::Other(format!("internal error in `{method}`"))));
@@ -166,33 +173,40 @@ pub fn serve_lines(h: &Mutex<Headless>, mut r: impl BufRead, mut w: impl Write) 
 }
 
 /// One TCP connection: the first request must be `auth {token}`, as on the app's channel.
-fn serve_connection(h: &Mutex<Headless>, stream: std::net::TcpStream, token: &str) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(600)))?;
-    let mut r = std::io::BufReader::new(stream.try_clone()?);
-    let mut w = stream;
+fn serve_connection(headless: &Mutex<Headless>, stream: std::net::TcpStream, token: &str) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(MCP_IDLE_TIMEOUT))?;
+    let mut reader = std::io::BufReader::new(stream.try_clone()?);
+    let mut writer = stream;
     let mut line = String::new();
-    let mut authed = false;
-    let mut deadline = Some(AuthDeadline::start(&w, AUTH_TIMEOUT)?);
+    let mut authenticated = false;
+    let mut deadline = Some(AuthDeadline::start(&writer, AUTH_TIMEOUT)?);
+
     loop {
-        match read_bounded_line(&mut r, &mut line)? {
+        match read_bounded_line(&mut reader, &mut line)? {
             LineRead::Eof => return Ok(()),
-            LineRead::TooLong => return write_reply(&mut w, &json!({"id": null, "ok": false, "error": "request too large"})),
+            LineRead::TooLong => return write_reply(&mut writer, &json!({"id": null, "ok": false, "error": "request too large"})),
             LineRead::Line if line.trim().is_empty() => continue,
             LineRead::Line => {}
         }
-        if authed {
-            write_reply(&mut w, &respond(h, &line))?;
+
+        if authenticated {
+            write_reply(&mut writer, &respond(headless, &line))?;
             continue;
         }
-        let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-        let supplied = req.get("params").and_then(|p| p.get("token")).and_then(Value::as_str).unwrap_or_default();
-        authed = req.get("method").and_then(Value::as_str) == Some("auth") && token_matches(token, supplied);
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        if !authed {
-            return write_reply(&mut w, &json!({"id": id, "ok": false, "error": "authenticate first: {\"method\":\"auth\",\"params\":{\"token\":…}}"}));
+
+        let request: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+            log::debug!("unauthenticated request is not JSON: {error}");
+            Value::Null
+        });
+        let supplied = request.get("params").and_then(|p| p.get("token")).and_then(Value::as_str).unwrap_or_default();
+        authenticated = request.get("method").and_then(Value::as_str) == Some("auth") && token_matches(token, supplied);
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        if !authenticated {
+            return write_reply(&mut writer, &json!({"id": id, "ok": false, "error": "authenticate first: {\"method\":\"auth\",\"params\":{\"token\":…}}"}));
         }
+
         drop(deadline.take());
-        write_reply(&mut w, &json!({"id": id, "ok": true}))?;
+        write_reply(&mut writer, &json!({"id": id, "ok": true}))?;
     }
 }
 
@@ -216,13 +230,18 @@ pub fn serve_listener(listener: TcpListener, h: Arc<Mutex<Headless>>, token: Str
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let Some(permit) = limiter.try_acquire(MAX_CONNECTIONS) else {
-            let _ = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"}));
+            if let Err(error) = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"})) {
+                log::debug!("could not tell a refused client why: {error}");
+            }
             continue;
         };
+
         let (h, token) = (h.clone(), token.clone());
         std::thread::spawn(move || {
             let _permit = permit;
-            let _ = serve_connection(&h, stream, &token);
+            if let Err(error) = serve_connection(&h, stream, &token) {
+                log::debug!("connection ended with an error: {error}");
+            }
         });
     }
     Ok(())

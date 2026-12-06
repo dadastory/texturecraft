@@ -14,3 +14,7 @@ texturecraft-texel = { workspace = true }
 texturecraft-geom = { workspace = true }
 rayon = { workspace = true }
 half = { workspace = true }
+
+# Reads the free memory the rebuildable caches stay within
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sysinfo = { workspace = true }

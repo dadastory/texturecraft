@@ -105,13 +105,64 @@ mod tests {
         }
         map.paint(&[Vec2::new(1e6, -1e6)], 0.1, 1.0, 0.5, 1.0).unwrap();
         assert_eq!(map, before);
-        assert!(map.paint(&[Vec2::ZERO, Vec2::new(1e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).is_err());
-        assert_eq!(map, before);
-        let mut big = BakePaintMap::constant(0.0).resized(4096, 4096).unwrap();
-        let untouched = big.clone();
-        assert!(big.paint(&[Vec2::splat(0.5); 8], 1.0, 1.0, 0.5, 1.0).is_err());
-        assert_eq!(big, untouched, "nothing was painted before the refusal");
-        assert!(big.paint(&[Vec2::splat(0.5)], 1.0, 1.0, 0.5, 1.0).is_ok(), "one such dab is within the budget");
-        assert!(BakePaintMap::constant(0.0).resized(0, 4).is_err() && BakePaintMap::constant(0.0).resized(100_000, 100_000).is_err());
+        map.paint(&[Vec2::new(1e6, -1e6), Vec2::new(2e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).unwrap();
+        assert_eq!(map, before, "a stroke far off the map paints nothing");
+        assert!(BakePaintMap::constant(0.0).resized(0, 4).is_err());
+        assert!(BakePaintMap::constant(0.0).resized(u32::MAX, u32::MAX).is_err(), "a map too large for memory is an error");
+    }
+
+    #[test]
+    fn a_stroke_reaching_far_off_the_map_paints_its_part_on_the_map() {
+        let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+
+        // Once refused for its dab count: 1e10 dabs, all but a few thousand off the map
+        map.paint(&[Vec2::ZERO, Vec2::new(1e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).unwrap();
+
+        assert!(map.sample(Vec2::splat(0.5)) > 0.0, "the diagonal is painted");
+        assert_eq!(map.sample(Vec2::new(0.9, 0.1)), 0.0, "texels off the stroke keep their value");
+    }
+
+    #[test]
+    fn strokes_with_an_overflowing_uv_span_accumulate_each_dab() {
+        let radius = 3e38_f32;
+        let center = Vec2::splat(0.5);
+        let mut single = BakePaintMap::constant(0.0);
+        single.paint(&[center], radius, 1.0, 0.5, 0.25).unwrap();
+
+        let endpoints = [Vec2::new(-radius, center.y), Vec2::new(radius, center.y)];
+        for points in [endpoints, [endpoints[1], endpoints[0]]] {
+            let mut stroke = BakePaintMap::constant(0.0);
+            stroke.paint(&points, radius, 1.0, 0.5, 0.25).unwrap();
+
+            assert!(stroke.sample(center) > single.sample(center), "off-center dabs should also paint the crossing");
+        }
+    }
+
+    #[test]
+    fn strokes_from_the_edge_of_f32_paint_their_crossing_promptly() {
+        // Their length overflows f32 (and once made the dab loop run to u64::MAX)
+        for (from, to) in [(Vec2::new(0.5, 0.5), Vec2::new(1e38, 0.5)), (Vec2::new(-1e38, 0.5), Vec2::new(1e38, 0.5))] {
+            let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+            let started = std::time::Instant::now();
+
+            map.paint(&[from, to], 0.05, 1.0, 0.5, 1.0).unwrap();
+
+            assert!(started.elapsed().as_secs() < 5, "{from} -> {to} returns promptly");
+            assert!(map.sample(Vec2::new(0.95, 0.5)) > 0.5, "{from} -> {to} paints where it crosses the map");
+            assert!(map.values.iter().all(|v| v.is_finite()));
+            assert_eq!(map.sample(Vec2::new(0.5, 0.05)), 0.0, "texels off the stroke keep their value");
+        }
+
+        // A diagonal from far out on both sides crosses the map along its diagonal
+        let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+        map.paint(&[Vec2::splat(-1e38), Vec2::splat(1e38)], 0.05, 1.0, 0.5, 1.0).unwrap();
+        assert!(map.sample(Vec2::splat(0.5)) > 0.5, "the diagonal is painted");
+        assert_eq!(map.sample(Vec2::new(0.5, 0.05)), 0.0, "the bottom edge off the diagonal keeps its value");
+
+        // An offset diagonal (y = x + 0.5) keeps its line instead of one bent by clamped ends
+        let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+        map.paint(&[Vec2::new(-1_000_000.0, -999_999.5), Vec2::new(1_000_000.0, 1_000_000.5)], 0.05, 1.0, 0.5, 1.0).unwrap();
+        assert!(map.sample(Vec2::new(0.25, 0.75)) > 0.5, "the offset diagonal is painted");
+        assert_eq!(map.sample(Vec2::new(0.75, 0.9)), 0.0, "texels off the offset diagonal keep their value");
     }
 }

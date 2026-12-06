@@ -1,5 +1,11 @@
 //! UV padding: fill uncovered texels from their nearest covered texel.
 
+mod dilation_error;
+
+use std::convert::Infallible;
+
+pub use dilation_error::DilationError;
+
 /// No source texel.
 pub const NONE: u32 = u32::MAX;
 
@@ -28,39 +34,102 @@ impl DilationMap {
 
     pub fn in_rectangular_blocks(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32)) -> DilationMap {
         let n = (width as usize).saturating_mul(height as usize);
-        let mut src = vec![NONE; n];
-        let bsz = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
-        let is_covered = |i: usize| covered.get(i).copied().unwrap_or(false);
-        // Breadth first, one distance at a time; only island borders seed it (interior texels
-        // have nothing to spread to, so the result is the same at a fraction of the work).
-        let mut frontier = Vec::new();
-        for i in 0..n {
-            if is_covered(i) {
-                if let Some(s) = src.get_mut(i) {
-                    *s = i as u32;
+        match Self::fill(covered, width, height, max_dist, block, vec![NONE; n], push_texel) {
+            Ok(map) => map,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`DilationMap::in_rectangular_blocks`] that reports a map the source indices cannot address
+    /// (more than `u32::MAX` texels) or that is too large for memory, instead of aliasing or aborting.
+    /// The map and the padding queues are both allocated fallibly.
+    pub fn try_in_rectangular_blocks(
+        covered: &[bool],
+        width: u32,
+        height: u32,
+        max_dist: Option<u32>,
+        block: (u32, u32),
+    ) -> Result<DilationMap, DilationError> {
+        // A source index is a u32 and NONE is its largest value, so every texel needs an index below it
+        let texels = u64::from(width) * u64::from(height);
+        let n = usize::try_from(texels).ok().filter(|_| texels <= u64::from(NONE)).ok_or(DilationError::TooManyTexels { width, height })?;
+
+        let mut src = Vec::new();
+        src.try_reserve_exact(n).map_err(DilationError::OutOfMemory)?;
+        src.resize(n, NONE);
+        Self::fill(covered, width, height, max_dist, block, src, try_push_texel)
+    }
+
+    /// Pad into `src`, which holds `width × height` texels set to [`NONE`]; `push` adds a texel to a
+    /// queue, where it fails when the queue cannot grow
+    fn fill<E>(
+        covered: &[bool],
+        width: u32,
+        height: u32,
+        max_dist: Option<u32>,
+        block: (u32, u32),
+        mut src: Vec<u32>,
+        push: impl Fn(&mut Vec<u32>, u32) -> Result<(), E>,
+    ) -> Result<DilationMap, E> {
+        let block_size = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
+        let limit = max_dist.unwrap_or(u32::MAX);
+        if limit == 0 {
+            for (i, (slot, &present)) in src.iter_mut().zip(covered).enumerate() {
+                if present {
+                    *slot = i as u32;
                 }
-                if neighbours(i, width, height, bsz).any(|j| !is_covered(j)) {
-                    frontier.push(i);
+            }
+
+            return Ok(DilationMap { width, height, src });
+        }
+
+        // Slide a three-column window along each atlas block to seed island borders in row order
+        let row_width = width.max(1) as usize;
+        let is_covered = |i: usize| covered.get(i).copied().unwrap_or(false);
+        let mut frontier = Vec::new();
+        for (y, row) in src.chunks_mut(row_width).enumerate() {
+            let center = y * row_width;
+            let above = if y.is_multiple_of(block_size.1 as usize) { center } else { center - row_width };
+            let below = if y + 1 == height as usize || (y + 1).is_multiple_of(block_size.1 as usize) { center } else { center + row_width };
+            let full_column = |x| is_covered(center + x) && is_covered(above + x) && is_covered(below + x);
+
+            for (block_x, slots) in row.chunks_mut(block_size.0 as usize).enumerate() {
+                let start = block_x * block_size.0 as usize;
+                let columns = slots.len();
+                let mut left = true;
+                let mut middle = full_column(start);
+                for (offset, slot) in slots.iter_mut().enumerate() {
+                    let x = start + offset;
+                    let right = offset + 1 == columns || full_column(x + 1);
+                    let index = center + x;
+                    if is_covered(index) {
+                        *slot = index as u32;
+                        if !(left && middle && right) {
+                            push(&mut frontier, index as u32)?;
+                        }
+                    }
+                    (left, middle) = (middle, right);
                 }
             }
         }
-        let limit = max_dist.unwrap_or(u32::MAX);
-        let mut d = 0;
-        while d < limit && !frontier.is_empty() {
+
+        let mut distance = 0;
+        while distance < limit && !frontier.is_empty() {
             let mut next = Vec::new();
             for &i in &frontier {
-                let from = src.get(i).copied().unwrap_or(NONE);
-                for j in neighbours(i, width, height, bsz) {
+                let from = src.get(i as usize).copied().unwrap_or(NONE);
+                for j in neighbours(i as usize, width, height, block_size) {
                     if let Some(s) = src.get_mut(j).filter(|s| **s == NONE) {
                         *s = from;
-                        next.push(j);
+                        push(&mut next, j as u32)?;
                     }
                 }
             }
             frontier = next;
-            d += 1;
+            distance += 1;
         }
-        DilationMap { width, height, src }
+
+        Ok(DilationMap { width, height, src })
     }
 
     /// Copy padded values in place: `data` holds `comps` components per texel. Texels with no
@@ -71,6 +140,7 @@ impl DilationMap {
             if s == i || s == NONE as usize {
                 continue;
             }
+
             for c in 0..comps {
                 if let Some(v) = data.get(s * comps + c).copied()
                     && let Some(d) = data.get_mut(i * comps + c)
@@ -86,9 +156,24 @@ impl DilationMap {
         if x >= self.width || y >= self.height {
             return None;
         }
+
         let s = *self.src.get((y * self.width + x) as usize)?;
         (s != NONE).then(|| (s % self.width, s / self.width))
     }
+}
+
+/// Add `texel` to a padding queue that grows without limit
+fn push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), Infallible> {
+    queue.push(texel);
+    Ok(())
+}
+
+/// Add `texel` to a padding queue, reporting memory the allocator refuses
+fn try_push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), DilationError> {
+    queue.try_reserve(1).map_err(DilationError::OutOfMemory)?;
+    queue.push(texel);
+
+    Ok(())
 }
 
 /// The 8-neighbours of texel `i` of a `w × h` image inside the image and inside its `bsz`
@@ -148,26 +233,29 @@ mod tests {
     }
 
     /// The plain multi-source BFS (every covered texel seeds, one queue).
-    fn reference(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: u32) -> Vec<u32> {
+    fn reference(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32)) -> Vec<u32> {
         let n = (width * height) as usize;
         let (mut src, mut dist) = (vec![NONE; n], vec![u32::MAX; n]);
         let mut queue = std::collections::VecDeque::new();
-        for i in (0..n).filter(|i| covered[*i]) {
+        for i in (0..n).filter(|i| covered.get(*i) == Some(&true)) {
             src[i] = i as u32;
             dist[i] = 0;
             queue.push_back(i);
         }
-        let (w, h, b) = (width as i64, height as i64, if block == 0 { i64::MAX } else { block as i64 });
+        let (w, h) = (i64::from(width), i64::from(height));
+        let [bw, bh] = [block.0, block.1].map(|side| if side == 0 { i64::MAX } else { i64::from(side) });
         while let Some(i) = queue.pop_front() {
             if dist[i] >= max_dist.unwrap_or(u32::MAX) {
                 continue;
             }
+
             let (x, y) = (i as i64 % w, i as i64 / w);
             for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
                 let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w || ny >= h || nx / b != x / b || ny / b != y / b {
+                if nx < 0 || ny < 0 || nx >= w || ny >= h || nx / bw != x / bw || ny / bh != y / bh {
                     continue;
                 }
+
                 let j = (ny * w + nx) as usize;
                 if dist[j] == u32::MAX {
                     dist[j] = dist[i] + 1;
@@ -192,7 +280,17 @@ mod tests {
             })
             .collect();
         for (max_dist, block) in [(None, 0), (Some(3), 0), (Some(2), 8), (None, 16), (Some(1), 5)] {
-            assert_eq!(DilationMap::in_blocks(&covered, w, h, max_dist, block).src, reference(&covered, w, h, max_dist, block), "{max_dist:?} {block}");
+            assert_eq!(
+                DilationMap::in_blocks(&covered, w, h, max_dist, block).src,
+                reference(&covered, w, h, max_dist, (block, block)),
+                "{max_dist:?} {block}"
+            );
+        }
+
+        let partial = &covered[..covered.len() - 2 * w as usize - 1];
+        for limit in [Some(0), None] {
+            let block = (7, 3);
+            assert_eq!(DilationMap::in_rectangular_blocks(partial, w, h, limit, block).src, reference(partial, w, h, limit, block));
         }
     }
 
@@ -218,5 +316,11 @@ mod rectangular_test {
                 assert_eq!(padding.source(x, y).is_some(), x < 4 && y < 3);
             }
         }
+        let fallible = DilationMap::try_in_rectangular_blocks(&covered, 8, 6, None, (4, 3)).unwrap();
+        assert_eq!(fallible, padding);
+
+        // One texel past what a u32 source index can address is refused before anything is allocated
+        let unaddressable = DilationMap::try_in_rectangular_blocks(&[], 65536, 65537, None, (0, 0));
+        assert!(matches!(unaddressable, Err(DilationError::TooManyTexels { width: 65536, height: 65537 })), "{unaddressable:?}");
     }
 }

@@ -22,12 +22,26 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use texturecraft_compose::{Composite, ImageRes};
-use texturecraft_core::Channel;
-use texturecraft_core::project::{DisplaySettings, ToneMapping};
+use texturecraft_core::project::{DisplaySettings, EnvAlignment, LEGACY_DIELECTRIC_F0_SCALE, ToneMapping};
+use texturecraft_core::{Channel, HeightToNormalMethod};
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh, OrbitCamera};
 
+mod denoise_guide;
+#[cfg(test)]
+pub(crate) mod post_effect_tests;
+pub(crate) mod trace_effects;
+mod trace_image;
+mod trace_pixel;
+use denoise_guide::DenoiseGuide;
+pub use trace_effects::TraceEffects;
+pub use trace_image::TraceImage;
+use trace_pixel::TracePixel;
+
 use crate::ibl::EnvImage;
+
+/// A unit height over this share of a side tilts the normal 45°, as in export
+const HEIGHT_SPAN: f32 = 16.0;
 
 /// One texture set's composited channels.
 #[derive(Clone)]
@@ -35,7 +49,19 @@ pub struct TraceSet {
     /// Mesh material the set covers.
     pub material: usize,
     pub composite: Composite,
+    /// Height displacement and, with `height_in_normal`, height-to-normal strength
     pub height_strength: f32,
+    /// How much more the height slope tilts down the texture than across it ([`texturecraft_core::TextureSet::atlas_height_y_factor`])
+    pub height_y_factor: f32,
+    pub height_in_normal: bool,
+    pub height_to_normal: HeightToNormalMethod,
+}
+
+impl TraceSet {
+    /// The strength of the height slope in the shaded normal (0 when normal mixing replaces it)
+    pub fn normal_height_strength(&self) -> f32 {
+        if self.height_in_normal { self.height_strength } else { 0.0 }
+    }
 }
 
 /// Everything a pass reads (cheap to clone: shared or copy-on-write data).
@@ -47,6 +73,8 @@ pub struct TraceScene {
     pub env: Arc<EnvImage>,
     /// Environment rotation around +Y (radians), as in the viewport.
     pub env_rotation: f32,
+    /// The environment turns with the camera about the vertical axis (Environment Alignment: Camera).
+    pub env_camera: bool,
     /// Texture set per triangle (`usize::MAX`: none, default material).
     pub(crate) tri_set: Arc<Vec<usize>>,
     /// Importance sampling of the environment (None for an empty image).
@@ -61,6 +89,8 @@ pub struct TraceScene {
     pub(crate) radius: f32,
     /// Index of refraction of the Transmission channel.
     pub ior: f32,
+    /// Multiplier for Specular Level in the Metallic/Roughness model.
+    pub(crate) dielectric_f0_scale: f32,
     /// Thin lens: focus depth along the view axis (0: the camera's orbit target) and lens radius
     /// as a fraction of the mesh's bounding radius (the viewport's depth of field).
     pub lens: Option<[f32; 2]>,
@@ -93,6 +123,7 @@ impl TraceScene {
             sets,
             env,
             env_rotation,
+            env_camera: false,
             tri_set: Arc::new(tri_set),
             light,
             spec_gloss: false,
@@ -100,6 +131,7 @@ impl TraceScene {
             scatter_sigma: Vec3::ONE,
             radius,
             ior: 1.5,
+            dielectric_f0_scale: LEGACY_DIELECTRIC_F0_SCALE,
             lens: None,
         };
         let d = DisplaySettings::default();
@@ -130,9 +162,11 @@ impl TraceScene {
     /// [`TraceScene::for_display`] under `env`, from [`TraceScene::display_env`] of the same display.
     pub fn for_display_env(mesh: Arc<Mesh>, bvh: Arc<Bvh>, sets: Vec<TraceSet>, display: &DisplaySettings, env: Arc<EnvImage>) -> TraceScene {
         let mut scene = TraceScene::new(mesh, bvh, sets, env, display.env_rotation.to_radians());
+        scene.env_camera = display.env_alignment == EnvAlignment::Camera;
         scene.spec_gloss = display.spec_gloss;
         scene.set_scatter(display.scatter_color, display.scatter_radius);
         scene.ior = display.ior;
+        scene.dielectric_f0_scale = display.dielectric_f0_scale();
         scene.lens = display.dof.enabled.then_some([display.dof.focus_distance, display.dof.aperture]);
 
         scene
@@ -148,6 +182,7 @@ impl TraceScene {
         if lens <= 0.0 || along <= 1e-6 {
             return ray;
         }
+
         // The point this pixel sees on the focus plane, viewed from a random point of the lens.
         let depth = if focus > 0.0 { focus } else { cam.distance };
         let focal = ray.origin + ray.dir * ((depth - (ray.origin - cam.eye()).dot(fwd)) / along);
@@ -159,25 +194,23 @@ impl TraceScene {
     }
 
     /// World direction to environment space.
-    fn to_env(&self, d: Vec3) -> Vec3 {
-        let (s, c) = self.env_rotation.sin_cos();
-        Vec3::new(c * d.x - s * d.z, d.y, s * d.x + c * d.z)
+    fn to_env(direction: Vec3, (sin, cos): (f32, f32)) -> Vec3 {
+        Vec3::new(cos * direction.x - sin * direction.z, direction.y, sin * direction.x + cos * direction.z)
     }
 
-    fn env(&self, d: Vec3) -> Vec3 {
-        self.env.sample(self.to_env(d))
+    fn env(&self, direction: Vec3, rotation: (f32, f32)) -> Vec3 {
+        self.env.sample(Self::to_env(direction, rotation))
     }
 
     /// Solid-angle density of [`Self::sample_env`] picking world direction `d`.
-    fn env_pdf(&self, d: Vec3) -> f32 {
-        self.light.as_ref().map_or(0.0, |l| l.pdf(self.to_env(d)))
+    fn env_pdf(&self, direction: Vec3, rotation: (f32, f32)) -> f32 {
+        self.light.as_ref().map_or(0.0, |light| light.pdf(Self::to_env(direction, rotation)))
     }
 
     /// A world direction toward the environment, chosen by brightness, with its density.
-    fn sample_env(&self, rng: &mut Rng) -> Option<(Vec3, f32)> {
-        let (e, pdf) = self.light.as_ref()?.sample(rng.next(), rng.next(), rng.next(), rng.next())?;
-        let (s, c) = self.env_rotation.sin_cos();
-        Some((Vec3::new(c * e.x + s * e.z, e.y, -s * e.x + c * e.z), pdf))
+    fn sample_env(&self, rng: &mut Rng, (sin, cos): (f32, f32)) -> Option<(Vec3, f32)> {
+        let (direction, pdf) = self.light.as_ref()?.sample(rng.next(), rng.next(), rng.next(), rng.next())?;
+        Some((Vec3::new(cos * direction.x + sin * direction.z, direction.y, -sin * direction.x + cos * direction.z), pdf))
     }
 }
 
@@ -199,16 +232,22 @@ impl EnvSampler {
         if w == 0 || h == 0 || env.data.len() < w * h {
             return None;
         }
-        let mut weight: Vec<f32> = env.data.iter().take(w * h).map(|c| luminance(Vec3::from(*c)).max(0.0)).collect();
-        for (y, row) in weight.chunks_mut(w).enumerate() {
+
+        let mut prob: Vec<f32> = env.data.iter().take(w * h).map(|c| luminance(Vec3::from(*c)).max(0.0)).collect();
+        for (y, row) in prob.chunks_mut(w).enumerate() {
             let sin = (PI * (y as f32 + 0.5) / h as f32).sin();
             row.iter_mut().for_each(|v| *v = (*v + 1e-4) * sin);
         }
-        let total: f32 = weight.iter().sum();
+
+        let total: f32 = prob.iter().sum();
         if !total.is_finite() || total <= 0.0 {
             return None;
         }
-        let prob: Vec<f32> = weight.iter().map(|v| v / total).collect();
+
+        for probability in &mut prob {
+            *probability /= total;
+        }
+
         let mut rows = Vec::with_capacity(h);
         let mut cols = Vec::with_capacity(w * h);
         let mut acc_rows = 0.0;
@@ -222,6 +261,7 @@ impl EnvSampler {
                 cols.push(acc);
             }
         }
+
         Some(EnvSampler { width: w, height: h, rows, cols, prob })
     }
 
@@ -255,14 +295,31 @@ pub struct TraceDisplay {
     pub env_opacity: f32,
     /// Filter the remaining noise (edge-aware; keeps texture detail).
     pub denoise: bool,
+    /// The plain background behind the mesh at the top and at the bottom of the view (linear RGB).
+    pub background: [[f32; 3]; 2],
+    pub effects: TraceEffects,
 }
 
 impl TraceDisplay {
-    /// Exposure, tone mapping and background as the viewport shows them.
-    pub fn from_display(d: &DisplaySettings) -> TraceDisplay {
-        TraceDisplay { exposure: d.env_exposure.exp2(), aces: d.tone_mapping == ToneMapping::AcesFilmic, env_opacity: d.env_opacity, denoise: false }
+    /// Exposure, tone mapping, environment opacity and post effects from the project display settings.
+    pub fn from_display(display: &DisplaySettings) -> TraceDisplay {
+        TraceDisplay {
+            exposure: display.env_exposure.exp2(),
+            aces: display.tone_mapping == ToneMapping::AcesFilmic,
+            env_opacity: display.env_opacity,
+            denoise: false,
+            background: crate::DEFAULT_BACKGROUND,
+            effects: TraceEffects::from_display(display),
+        }
     }
 }
+
+/// Light bounces after the camera hit, by default and at most
+pub const DEFAULT_BOUNCES: u32 = 6;
+pub const MAX_BOUNCES: u32 = 32;
+
+/// Most samples per pixel a render may take
+pub const MAX_TRACE_SAMPLES: u32 = 16384;
 
 /// Light transport settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -273,7 +330,7 @@ pub struct TraceSettings {
 
 impl Default for TraceSettings {
     fn default() -> Self {
-        TraceSettings { bounces: 6 }
+        TraceSettings { bounces: DEFAULT_BOUNCES }
     }
 }
 
@@ -311,9 +368,22 @@ pub struct Tracer {
 }
 
 impl Tracer {
+    /// A view of `width × height` pixels (at least 1 a side)
     pub fn new(width: u32, height: u32) -> Tracer {
-        let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
-        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); (w * h) as usize] }
+        let (w, h) = (width.max(1), height.max(1));
+        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); w as usize * h as usize] }
+    }
+
+    /// [`Tracer::new`] that reports a view too large for memory instead of aborting
+    pub fn try_new(width: u32, height: u32) -> Result<Tracer, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        let too_large = || format!("Not enough memory to path trace {w} x {h} pixels on the CPU");
+        let pixels = usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| too_large())?;
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(pixels).map_err(|_| too_large())?;
+        acc.resize(pixels, Px::default());
+
+        Ok(Tracer { width: w, height: h, samples: 0, row: 0, acc })
     }
 
     /// Add one sample per pixel.
@@ -325,6 +395,8 @@ impl Tracer {
     /// new sample then counts in [`Tracer::samples`]). Lets a single-threaded caller spread a
     /// pass over several frames.
     pub fn pass_rows(&mut self, scene: &TraceScene, cam: &OrbitCamera, settings: &TraceSettings, rows: u32) -> bool {
+        let rotation = if scene.env_camera { scene.env_rotation + crate::renderer::camera_yaw(cam) } else { scene.env_rotation };
+        let env_rotation = rotation.sin_cos();
         let (w, h, pass) = (self.width, self.height, self.samples);
         let aspect = w as f32 / h as f32;
         let (y0, y1) = (self.row, self.row.saturating_add(rows.max(1)).min(h));
@@ -335,7 +407,7 @@ impl Tracer {
                 let mut rng = Rng::new(x as u32, y as u32, pass);
                 let ndc = Vec2::new((x as f32 + rng.next()) / w as f32 * 2.0 - 1.0, 1.0 - (y as f32 + rng.next()) / h as f32 * 2.0);
                 let ray = scene.camera_ray(cam, ndc, aspect, &mut rng);
-                match trace(scene, ray.origin, ray.dir, settings, &mut rng) {
+                match trace(scene, ray.origin, ray.dir, settings, env_rotation, &mut rng) {
                     Some(s) => {
                         px.hit += s.radiance;
                         px.hit_lum2 += luminance(s.radiance).powi(2);
@@ -344,7 +416,7 @@ impl Tracer {
                         px.depth += s.depth;
                         px.hits += 1.0;
                     }
-                    None => px.env += scene.env(ray.dir),
+                    None => px.env += scene.env(ray.dir, env_rotation),
                 }
             }
         });
@@ -360,28 +432,35 @@ impl Tracer {
 
     /// Tone-mapped sRGB pixels, row-major from the top.
     pub fn rgba8(&self, d: &TraceDisplay) -> Vec<u8> {
+        self.try_rgba8(d).unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::for_value(self.acc.as_slice())))
+    }
+
+    /// Resolve the frame, reporting allocation failures from denoising and post-processing.
+    pub fn try_rgba8(&self, display: &TraceDisplay) -> Result<Vec<u8>, std::collections::TryReserveError> {
+        let denoised = if display.denoise { self.denoise()? } else { Vec::new() };
+
+        trace_effects::encode([self.width, self.height], display, |i| self.trace_pixel(i, &denoised))
+    }
+
+    /// Keep just the post-processing inputs, so a finished render can release its trace data.
+    pub fn try_freeze_display(&self, display: &TraceDisplay) -> Result<TraceImage, std::collections::TryReserveError> {
+        let denoised = if display.denoise { self.denoise()? } else { Vec::new() };
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(self.acc.len())?;
+
+        (0..self.acc.len()).into_par_iter().map(|i| self.trace_pixel(i, &denoised)).collect_into_vec(&mut pixels);
+
+        Ok(TraceImage { size: [self.width, self.height], samples: self.samples, pixels, display: *display })
+    }
+
+    fn trace_pixel(&self, i: usize, denoised: &[Vec3]) -> TracePixel {
+        let px = &self.acc[i];
         let n = self.samples.max(1) as f32;
-        let (w, h) = (self.width as f32, self.height as f32);
-        let denoised = if d.denoise { self.denoise() } else { Vec::new() };
-        let mut out = vec![0u8; self.acc.len() * 4];
-        out.par_chunks_mut(4).zip(self.acc.par_iter()).enumerate().for_each(|(i, (o, px))| {
-            let uv = Vec2::new(((i as u32 % self.width) as f32 + 0.5) / w, ((i as u32 / self.width) as f32 + 0.5) / h);
-            let a = px.hits / n;
-            let misses = n - px.hits;
-            let back = if misses > 0.0 { backdrop(uv).lerp(tonemap(px.env / misses, d), d.env_opacity.clamp(0.0, 1.0)) } else { backdrop(uv) };
-            let mean = denoised.get(i).copied().unwrap_or(px.hit / px.hits.max(1.0));
-            let scene = if px.hits > 0.0 { tonemap(mean, d) } else { Vec3::ZERO };
-            let c = back.lerp(scene, a);
-            for (k, v) in c.to_array().into_iter().enumerate() {
-                if let Some(o) = o.get_mut(k) {
-                    *o = (texturecraft_texel::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                }
-            }
-            if let Some(o) = o.get_mut(3) {
-                *o = 255;
-            }
-        });
-        out
+        let misses = n - px.hits;
+        let environment = if misses > 0.0 { px.env / misses } else { Vec3::ZERO };
+        let scene = if px.hits > 0.0 { denoised.get(i).copied().unwrap_or(px.hit / px.hits.max(1.0)) } else { Vec3::ZERO };
+
+        TracePixel { scene, coverage: px.hits / n, environment }
     }
 }
 
@@ -390,75 +469,93 @@ impl Tracer {
     /// reflectance (so texture detail stays sharp), filtered five times with growing steps, its
     /// weights falling off across normal, depth and luminance edges (scaled by the estimated
     /// noise), then multiplied back. Returns the mean radiance per pixel.
-    fn denoise(&self) -> Vec<Vec3> {
+    fn denoise(&self) -> Result<Vec<Vec3>, std::collections::TryReserveError> {
+        const MIN_REFLECTANCE: f32 = 0.02;
+        const LUMINANCE_SIGMAS: f32 = 4.0;
+        const LUMINANCE_FLOOR: f32 = 1e-3;
+        const NORMAL_EXPONENT: i32 = 64;
+        const DEPTH_TOLERANCE: f32 = 0.01;
+        const DEPTH_FLOOR: f32 = 1e-3;
+        const MIN_TOTAL_WEIGHT: f32 = 1e-8;
+
         let (w, h) = (self.width as usize, self.height as usize);
-        struct G {
-            illum: Vec3,
-            albedo: Vec3,
-            normal: Vec3,
-            depth: f32,
-            var: f32,
-            hit: bool,
-        }
-        let guides: Vec<G> = self
-            .acc
+        let mut guides = Vec::new();
+        guides.try_reserve_exact(self.acc.len())?;
+        let mut current = Vec::new();
+        current.try_reserve_exact(self.acc.len())?;
+        self.acc
             .par_iter()
-            .map(|px| {
-                let n = px.hits.max(1.0);
-                let albedo = (px.albedo / n).max(Vec3::splat(0.02));
-                let mean = px.hit / n;
-                let var = (px.hit_lum2 / n - luminance(mean).powi(2)).max(0.0) / n;
-                let a = luminance(albedo).max(0.02);
-                G { illum: mean / albedo, albedo, normal: px.normal.normalize_or(Vec3::Z), depth: px.depth / n, var: var / (a * a), hit: px.hits > 0.0 }
+            .map(|pixel| {
+                let hits = pixel.hits.max(1.0);
+                let albedo = (pixel.albedo / hits).max(Vec3::splat(MIN_REFLECTANCE));
+                let mean = pixel.hit / hits;
+                let mean_variance = (pixel.hit_lum2 / hits - luminance(mean).powi(2)).max(0.0) / hits;
+                let albedo_luminance = luminance(albedo).max(MIN_REFLECTANCE);
+                let guide = DenoiseGuide { albedo, normal: pixel.normal.normalize_or(Vec3::Z), depth: pixel.depth / hits, hit: pixel.hits > 0.0 };
+                (guide, (mean / albedo, mean_variance / (albedo_luminance * albedo_luminance)))
             })
-            .collect();
-        const H: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-        let mut cur: Vec<(Vec3, f32)> = guides.iter().map(|g| (g.illum, g.var)).collect();
+            .unzip_into_vecs(&mut guides, &mut current);
+
+        const KERNEL: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+        let mut next = Vec::new();
+        next.try_reserve_exact(guides.len())?;
+
         for step in [1usize, 2, 4, 8, 16] {
-            let prev = cur;
-            cur = (0..w * h)
+            (0..guides.len())
                 .into_par_iter()
                 .map(|i| {
-                    let (Some(p), Some(&(ip, vp))) = (guides.get(i), prev.get(i)) else { return (Vec3::ZERO, 0.0) };
+                    let (Some(p), Some(&(illumination, variance))) = (guides.get(i), current.get(i)) else { return (Vec3::ZERO, 0.0) };
                     if !p.hit {
-                        return (ip, vp);
+                        return (illumination, variance);
                     }
+
                     let (x, y) = ((i % w) as i64, (i / w) as i64);
-                    let sigma_l = 4.0 * vp.sqrt() + 1e-3;
-                    let (mut sum, mut wsum, mut vsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
-                    for (j, hy) in H.iter().enumerate() {
-                        for (k, hx) in H.iter().enumerate() {
-                            let qx = x + (k as i64 - 2) * step as i64;
-                            let qy = y + (j as i64 - 2) * step as i64;
-                            if qx < 0 || qy < 0 || qx >= w as i64 || qy >= h as i64 {
+                    let luminance_scale = LUMINANCE_SIGMAS * variance.sqrt() + LUMINANCE_FLOOR;
+                    let (mut sum, mut weight_sum, mut variance_sum) = (Vec3::ZERO, 0.0f32, 0.0f32);
+                    for (j, hy) in KERNEL.iter().enumerate() {
+                        for (k, hx) in KERNEL.iter().enumerate() {
+                            let sample_x = x + (k as i64 - 2) * step as i64;
+                            let sample_y = y + (j as i64 - 2) * step as i64;
+                            if sample_x < 0 || sample_y < 0 || sample_x >= w as i64 || sample_y >= h as i64 {
                                 continue;
                             }
-                            let qi = qy as usize * w + qx as usize;
-                            let (Some(q), Some(&(iq, vq))) = (guides.get(qi), prev.get(qi)) else { continue };
+
+                            let sample_index = sample_y as usize * w + sample_x as usize;
+                            let (Some(q), Some(&(sample_illumination, sample_variance))) = (guides.get(sample_index), current.get(sample_index)) else {
+                                continue;
+                            };
+
                             if !q.hit {
                                 continue;
                             }
-                            let wn = p.normal.dot(q.normal).max(0.0).powi(64);
-                            let wz = (-(p.depth - q.depth).abs() / (0.01 * p.depth.max(1e-3) * step as f32)).exp();
-                            let wl = (-(luminance(ip) - luminance(iq)).abs() / sigma_l).exp();
-                            let wt = hx * hy * wn * wz * wl;
-                            sum += iq * wt;
-                            wsum += wt;
-                            vsum += wt * wt * vq;
+
+                            let normal_weight = p.normal.dot(q.normal).max(0.0).powi(NORMAL_EXPONENT);
+                            let depth_weight = (-(p.depth - q.depth).abs() / (DEPTH_TOLERANCE * p.depth.max(DEPTH_FLOOR) * step as f32)).exp();
+                            let luminance_weight = (-(luminance(illumination) - luminance(sample_illumination)).abs() / luminance_scale).exp();
+                            let weight = hx * hy * normal_weight * depth_weight * luminance_weight;
+                            sum += sample_illumination * weight;
+                            weight_sum += weight;
+                            variance_sum += weight * weight * sample_variance;
                         }
                     }
-                    if wsum > 1e-8 { (sum / wsum, vsum / (wsum * wsum)) } else { (ip, vp) }
+                    if weight_sum > MIN_TOTAL_WEIGHT { (sum / weight_sum, variance_sum / (weight_sum * weight_sum)) } else { (illumination, variance) }
                 })
-                .collect();
+                .collect_into_vec(&mut next);
+            std::mem::swap(&mut current, &mut next);
         }
-        cur.iter().zip(&guides).map(|((illum, _), g)| *illum * g.albedo).collect()
+        drop(next);
+
+        let mut radiance = Vec::new();
+        radiance.try_reserve_exact(current.len())?;
+        radiance.extend(current.into_iter().zip(guides).map(|((illum, _), guide)| illum * guide.albedo));
+
+        Ok(radiance)
     }
 }
 
-/// The viewport's studio backdrop: a cool slate, lighter at the top (matches the post pass).
-fn backdrop(uv: Vec2) -> Vec3 {
-    let d = uv * 2.0 - Vec2::ONE;
-    Vec3::new(0.0295, 0.0343, 0.0437).lerp(Vec3::new(0.0110, 0.0130, 0.0168), uv.y) * (1.0 - 0.09 * d.length_squared())
+/// The viewport's plain background, top to bottom (matches the post pass).
+fn backdrop(uv: Vec2, d: &TraceDisplay) -> Vec3 {
+    Vec3::from(d.background[0]).lerp(Vec3::from(d.background[1]), uv.y)
 }
 
 fn tonemap(hdr: Vec3, d: &TraceDisplay) -> Vec3 {
@@ -466,6 +563,7 @@ fn tonemap(hdr: Vec3, d: &TraceDisplay) -> Vec3 {
     if !d.aces {
         return x.min(Vec3::ONE);
     }
+
     let v = x * 0.6;
     ((v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14)).clamp(Vec3::ZERO, Vec3::ONE)
 }
@@ -528,100 +626,113 @@ fn rnm(base: Vec3, detail: Vec3) -> Vec3 {
     (t * t.dot(u) - u * t.z).normalize_or(Vec3::Z)
 }
 
-fn surface(scene: &TraceScene, tri: u32, u: f32, v: f32, o: Vec3, d: Vec3, t: f32) -> Option<Surface> {
-    let m = &scene.mesh;
-    let i = tri as usize * 3;
-    let idx = [*m.indices.get(i)? as usize, *m.indices.get(i + 1)? as usize, *m.indices.get(i + 2)? as usize];
-    let p = idx.map(|k| m.positions.get(k).copied().unwrap_or(Vec3::ZERO));
-    let mut geo = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(Vec3::Y);
-    let nrm = idx.map(|k| m.normals.get(k).copied().unwrap_or(geo));
-    let mut n_geo = lerp3(nrm[0], nrm[1], nrm[2], u, v).normalize_or(geo);
-    let front = geo.dot(d) <= 0.0;
+fn surface(scene: &TraceScene, triangle: u32, u: f32, v: f32, origin: Vec3, direction: Vec3, distance: f32) -> Option<Surface> {
+    // Match the minimum roughness in the GPU tracer
+    const SPECULAR_ROUGHNESS_FLOOR: f32 = 0.045;
+    const SHEEN_ROUGHNESS_FLOOR: f32 = 0.07;
+
+    let mesh = &scene.mesh;
+    let first_index = triangle as usize * 3;
+    let indices = [*mesh.indices.get(first_index)? as usize, *mesh.indices.get(first_index + 1)? as usize, *mesh.indices.get(first_index + 2)? as usize];
+    let points = indices.map(|index| mesh.positions.get(index).copied().unwrap_or(Vec3::ZERO));
+    let mut geo = (points[1] - points[0]).cross(points[2] - points[0]).normalize_or(Vec3::Y);
+    let normals = indices.map(|index| mesh.normals.get(index).copied().unwrap_or(geo));
+    let mut interpolated_normal = lerp3(normals[0], normals[1], normals[2], u, v).normalize_or(geo);
+
+    let front = geo.dot(direction) <= 0.0;
     if !front {
         geo = -geo;
     }
-    if n_geo.dot(geo) < 0.0 {
-        n_geo = -n_geo;
+    if interpolated_normal.dot(geo) < 0.0 {
+        interpolated_normal = -interpolated_normal;
     }
-    let uvs = idx.map(|k| m.uvs.get(k).copied().unwrap_or(Vec2::ZERO));
-    let uv = uvs[0] * (1.0 - u - v) + uvs[1] * u + uvs[2] * v;
-    let tan = idx.map(|k| m.tangents.get(k).copied().unwrap_or(texturecraft_geom::glam::Vec4::X));
-    let tw = lerp3(tan[0].truncate(), tan[1].truncate(), tan[2].truncate(), u, v);
-    let sign = if tan[0].w < 0.0 { -1.0 } else { 1.0 };
 
-    let set = scene.tri_set.get(tri as usize).and_then(|s| scene.sets.get(*s));
-    // The composite texel at offset (dx, dy) from the hit.
-    let texel = |s: &TraceSet, dx: i32, dy: i32| {
-        let (w, h) = (s.composite.resolution.max(1) as i32, s.composite.height.max(1) as i32);
-        (((uv.x * w as f32).floor() as i32 + dx).rem_euclid(w) as u32, ((uv.y * h as f32).floor() as i32 + dy).rem_euclid(h) as u32)
-    };
-    let ch = |c: Channel, dx: i32, dy: i32| -> [f32; 3] {
-        let Some(s) = set else { return c.default_value() };
-        let (x, y) = texel(s, dx, dy);
-        s.composite.value(c, x, y)
-    };
-    let base = Vec3::from(ch(Channel::BaseColor, 0, 0));
-    // A UV tile smaller than its atlas block has fewer texels per UV unit: slopes per texel shrink.
-    let k = set.map_or(0.0, |s| {
-        let (x, y) = texel(s, 0, 0);
-        s.height_strength * s.composite.resolution as f32 / 16.0 * s.composite.block_scales.at(x, y)
+    let uvs = indices.map(|index| mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO));
+    let uv = uvs[0] * (1.0 - u - v) + uvs[1] * u + uvs[2] * v;
+    let tangents = indices.map(|index| mesh.tangents.get(index).copied().unwrap_or(texturecraft_geom::glam::Vec4::X));
+    let mesh_tangent = lerp3(tangents[0].truncate(), tangents[1].truncate(), tangents[2].truncate(), u, v);
+    let sign = if tangents[0].w < 0.0 { -1.0 } else { 1.0 };
+
+    let surface_texel = scene.tri_set.get(triangle as usize).and_then(|index| scene.sets.get(*index)).map(|set| {
+        let width = set.composite.resolution.max(1);
+        let height = set.composite.height.max(1);
+        let x = ((uv.x * width as f32).floor() as i32).rem_euclid(width as i32) as u32;
+        let y = ((uv.y * height as f32).floor() as i32).rem_euclid(height as i32) as u32;
+        (set, [width, height], [x, y])
     });
-    let n_height = if k != 0.0 {
-        let h = |dx, dy| ch(Channel::Height, dx, dy)[0];
-        Vec3::new(-(h(1, 0) - h(-1, 0)) * 0.5 * k, (h(0, 1) - h(0, -1)) * 0.5 * k, 1.0).normalize_or(Vec3::Z)
-    } else {
-        Vec3::Z
-    };
-    let detail = (Vec3::from(ch(Channel::Normal, 0, 0)) * 2.0 - Vec3::ONE).normalize_or(Vec3::Z);
-    let n_ts = rnm(n_height, detail);
-    let tt = (tw - n_geo * n_geo.dot(tw)).normalize_or(n_geo.any_orthonormal_vector());
-    let b = n_geo.cross(tt) * sign;
-    let mut n = (tt * n_ts.x + b * n_ts.y + n_geo * n_ts.z).normalize_or(n_geo);
-    if n.dot(-d) <= 0.0 {
-        n = n_geo;
+    let sample_channel = |channel: Channel| surface_texel.map_or_else(|| channel.default_value(), |(set, _, [x, y])| set.composite.value(channel, x, y));
+    let base = Vec3::from(sample_channel(Channel::BaseColor));
+
+    // A unit height over a sixteenth of either UV axis tilts 45°
+    let height_normal = surface_texel.map_or(Vec3::Z, |(set, [width, height], [x, y])| {
+        let strength = set.normal_height_strength() / HEIGHT_SPAN * set.composite.block_scales.at(x, y);
+        if strength == 0.0 {
+            return Vec3::Z;
+        }
+
+        let [slope_x, slope_y] = set.height_to_normal.slope(|dx, dy| {
+            let x = (x as i32 + dx).rem_euclid(width as i32) as u32;
+            let y = (y as i32 + dy).rem_euclid(height as i32) as u32;
+            set.composite.value(Channel::Height, x, y)[0]
+        });
+        let scale_y = height as f32 * set.height_y_factor;
+        Vec3::new(-slope_x * width as f32 * strength, slope_y * scale_y * strength, 1.0).normalize_or(Vec3::Z)
+    });
+
+    let detail = (Vec3::from(sample_channel(Channel::Normal)) * 2.0 - Vec3::ONE).normalize_or(Vec3::Z);
+    let tangent_normal = rnm(height_normal, detail);
+    let base_tangent = (mesh_tangent - interpolated_normal * interpolated_normal.dot(mesh_tangent)).normalize_or(interpolated_normal.any_orthonormal_vector());
+    let bitangent = interpolated_normal.cross(base_tangent) * sign;
+    let mut normal =
+        (base_tangent * tangent_normal.x + bitangent * tangent_normal.y + interpolated_normal * tangent_normal.z).normalize_or(interpolated_normal);
+    if normal.dot(-direction) <= 0.0 {
+        normal = interpolated_normal;
     }
-    let scalar = |c: Channel| ch(c, 0, 0)[0].clamp(0.0, 1.0);
+
+    let scalar = |channel| sample_channel(channel)[0].clamp(0.0, 1.0);
     let (sin, cos) = (scalar(Channel::AnisotropyAngle) * PI).sin_cos();
-    let turned = tt * cos + b * sin;
-    let tangent = (turned - n * n.dot(turned)).normalize_or(n.any_orthonormal_vector());
-    // Glossiness replaces roughness wherever a set has it (as in the viewport).
-    let roughness = match set {
-        Some(s) if s.composite.channels.contains_key(&Channel::Glossiness) => 1.0 - ch(Channel::Glossiness, 0, 0)[0],
-        _ => ch(Channel::Roughness, 0, 0)[0],
+    let turned_tangent = base_tangent * cos + bitangent * sin;
+    let tangent = (turned_tangent - normal * normal.dot(turned_tangent)).normalize_or(normal.any_orthonormal_vector());
+
+    // Match the viewport's preference for Glossiness when both channels exist
+    let roughness = match surface_texel {
+        Some((set, _, _)) if set.composite.channels.contains_key(&Channel::Glossiness) => 1.0 - sample_channel(Channel::Glossiness)[0],
+        _ => sample_channel(Channel::Roughness)[0],
     };
     let (diffuse, f0, metallic) = if scene.spec_gloss {
-        let f0 = Vec3::from(ch(Channel::Specular, 0, 0)).clamp(Vec3::ZERO, Vec3::ONE);
+        let f0 = Vec3::from(sample_channel(Channel::Specular)).clamp(Vec3::ZERO, Vec3::ONE);
         (base * (1.0 - f0.max_element()), f0, 0.0)
     } else {
-        let metallic = ch(Channel::Metallic, 0, 0)[0].clamp(0.0, 1.0);
-        let level = ch(Channel::SpecularLevel, 0, 0)[0].clamp(0.0, 1.0);
-        (base * (1.0 - metallic), Vec3::splat(0.08 * level).lerp(base, metallic), metallic)
+        let metallic = sample_channel(Channel::Metallic)[0].clamp(0.0, 1.0);
+        let level = sample_channel(Channel::SpecularLevel)[0].clamp(0.0, 1.0);
+        (base * (1.0 - metallic), Vec3::splat(scene.dielectric_f0_scale * level).lerp(base, metallic), metallic)
     };
-    let coat_base = if n_geo.dot(-d) > 0.0 { n_geo } else { geo };
-    let coat_n = match set {
-        Some(s) if s.composite.channels.contains_key(&Channel::CoatNormal) => {
-            let c = (Vec3::from(ch(Channel::CoatNormal, 0, 0)) * 2.0 - Vec3::ONE).normalize_or(Vec3::Z);
-            let turned = (tt * c.x + b * c.y + coat_base * c.z).normalize_or(coat_base);
-            if turned.dot(-d) > 0.0 { turned } else { coat_base }
+    let coat_base = if interpolated_normal.dot(-direction) > 0.0 { interpolated_normal } else { geo };
+    let coat_n = match surface_texel {
+        Some((set, _, _)) if set.composite.channels.contains_key(&Channel::CoatNormal) => {
+            let detail = (Vec3::from(sample_channel(Channel::CoatNormal)) * 2.0 - Vec3::ONE).normalize_or(Vec3::Z);
+            let tilted = (base_tangent * detail.x + bitangent * detail.y + coat_base * detail.z).normalize_or(coat_base);
+            if tilted.dot(-direction) > 0.0 { tilted } else { coat_base }
         }
         _ => coat_base,
     };
+
     Some(Surface {
-        pos: o + d * t,
+        pos: origin + direction * distance,
         geo,
-        n,
+        n: normal,
         tangent,
         diffuse,
         f0,
-        roughness: roughness.clamp(0.045, 1.0),
-        emissive: Vec3::from(ch(Channel::Emissive, 0, 0)),
-        opacity: ch(Channel::Opacity, 0, 0)[0].clamp(0.0, 1.0),
+        roughness: roughness.clamp(SPECULAR_ROUGHNESS_FLOOR, 1.0),
+        emissive: Vec3::from(sample_channel(Channel::Emissive)),
+        opacity: sample_channel(Channel::Opacity)[0].clamp(0.0, 1.0),
         anisotropy: scalar(Channel::AnisotropyLevel),
         coat: scalar(Channel::CoatWeight),
-        coat_roughness: scalar(Channel::CoatRoughness).max(0.045),
+        coat_roughness: scalar(Channel::CoatRoughness).max(SPECULAR_ROUGHNESS_FLOOR),
         coat_n,
-        sheen: Vec3::from(ch(Channel::SheenColor, 0, 0)).clamp(Vec3::ZERO, Vec3::ONE) * scalar(Channel::SheenWeight),
-        sheen_roughness: scalar(Channel::SheenRoughness).max(0.07),
+        sheen: Vec3::from(sample_channel(Channel::SheenColor)).clamp(Vec3::ZERO, Vec3::ONE) * scalar(Channel::SheenWeight),
+        sheen_roughness: scalar(Channel::SheenRoughness).max(SHEEN_ROUGHNESS_FLOOR),
         scatter: scalar(Channel::ScatterWeight),
         transmission: scalar(Channel::Transmission) * (1.0 - metallic),
         base: base.clamp(Vec3::ZERO, Vec3::ONE),
@@ -710,6 +821,7 @@ impl Ggx {
         if l.z <= 0.0 {
             return None;
         }
+
         let h = (l + self.v).normalize_or(Vec3::Z);
         let d = self.d(h);
         let g1v = smith_g1(self.v, self.at, self.ab);
@@ -872,6 +984,7 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     if sin2_t >= 1.0 {
         return 1.0;
     }
+
     let cos_t = (1.0 - sin2_t).sqrt();
     let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
     let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
@@ -899,6 +1012,7 @@ fn dielectric(s: &Surface, v: Vec3, ior: f32, rng: &mut Rng) -> Option<(Vec3, Ve
         let ll = lobe.local(l);
         return (l.dot(s.geo) > 0.0 && ll.z > 0.0).then(|| (l, Vec3::splat(smith_g1(ll, a, a))));
     }
+
     let cos_t = (1.0 - eta * eta * (1.0 - cos_i * cos_i)).max(0.0).sqrt();
     let l = (h * (eta * cos_i - cos_t) - v * eta).normalize_or(-v);
     let ll = lobe.local(l);
@@ -932,6 +1046,7 @@ fn random_walk(scene: &TraceScene, s: &Surface, rng: &mut Rng) -> Option<(Vec3, 
             let out = if n.dot(d) > 0.0 { n } else { -n };
             return w.is_finite().then_some((p + d * hit.t, out, w));
         }
+
         let tr = (-sigma * t).exp();
         w *= sigma * tr / mean(sigma * tr).max(1e-30);
         p += d * t;
@@ -957,41 +1072,48 @@ fn clamp_firefly(c: Vec3) -> Vec3 {
 
 /// Next-event estimation toward the environment from `pos` (geometric normal `geo`): `eval`
 /// gives the BRDF × cos toward a direction and the density of the path's own sampling of it.
-fn next_event(scene: &TraceScene, pos: Vec3, geo: Vec3, thr: Vec3, rng: &mut Rng, eval: impl Fn(Vec3) -> (Vec3, f32)) -> Vec3 {
-    let Some((wl, pdf_env)) = scene.sample_env(rng) else { return Vec3::ZERO };
+fn next_event(scene: &TraceScene, pos: Vec3, geo: Vec3, thr: Vec3, env_rotation: (f32, f32), rng: &mut Rng, eval: impl Fn(Vec3) -> (Vec3, f32)) -> Vec3 {
+    let Some((wl, pdf_env)) = scene.sample_env(rng, env_rotation) else { return Vec3::ZERO };
+
     if wl.dot(geo) <= 0.0 {
         return Vec3::ZERO;
     }
+
     let (f, pdf_brdf) = eval(wl);
     if f.max_element() <= 0.0 || scene.bvh.occluded(pos + geo * scene.eps, wl, f32::MAX) {
         return Vec3::ZERO;
     }
-    clamp_firefly(thr * f * scene.env(wl) * (mis(pdf_env, pdf_brdf) / pdf_env))
+
+    clamp_firefly(thr * f * scene.env(wl, env_rotation) * (mis(pdf_env, pdf_brdf) / pdf_env))
 }
 
 /// Radiance along a camera ray; None when it misses the mesh. Environment light is gathered
 /// both by sampling it directly (next-event estimation) and by BRDF sampling, combined with MIS.
-fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings, rng: &mut Rng) -> Option<Sample> {
+fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings, env_rotation: (f32, f32), rng: &mut Rng) -> Option<Sample> {
     let origin = o;
     let mut first: Option<(Vec3, Vec3, f32)> = None;
     let mut thr = Vec3::ONE;
     let mut l = Vec3::ZERO;
     let mut bounce = 0u32;
-    // Density of the BRDF sample that produced `d` (None for the camera ray).
+
+    // Density of the BRDF sample that produced `d` (None for the camera ray)
     let mut brdf_pdf: Option<f32> = None;
-    // Cutout surfaces don't count as bounces; cap them so a stack of cards can't loop forever.
+
+    // Cutout surfaces don't count as bounces; cap them so a stack of cards can't loop forever
     for _ in 0..settings.bounces + 24 {
         let Some(hit) = scene.bvh.closest(o, d, f32::MAX) else {
             let pdf = brdf_pdf?;
-            let w = if scene.light.is_some() { mis(pdf, scene.env_pdf(d)) } else { 1.0 };
-            l += clamp_firefly(thr * scene.env(d) * w);
+            let w = if scene.light.is_some() { mis(pdf, scene.env_pdf(d, env_rotation)) } else { 1.0 };
+            l += clamp_firefly(thr * scene.env(d, env_rotation) * w);
             break;
         };
+
         let Some(s) = surface(scene, hit.tri, hit.u, hit.v, o, d, hit.t) else { break };
         if rng.next() > s.opacity {
             o = s.pos - s.geo * scene.eps;
             continue;
         }
+
         if first.is_none() {
             first = Some(((s.diffuse + s.f0).min(Vec3::ONE), s.n, (s.pos - origin).length()));
         }
@@ -999,14 +1121,15 @@ fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings,
         if bounce >= settings.bounces {
             break;
         }
-        // Transmission is picked by its weight (a glass event, without next-event estimation);
-        // otherwise the surface shades as if it had none.
+
+        // Transmission weight selects a glass event that skips next-event estimation
         let glass = s.transmission > 0.0 && rng.next() < s.transmission;
         let bsdf = Bsdf::new(&s, -d);
-        // The BRDF is sampled with probability 1 − p_walk (densities below include that).
+
+        // The BRDF is sampled with probability 1 − p_walk (densities below include that)
         let keep = 1.0 - bsdf.p_walk;
         if !glass {
-            l += next_event(scene, s.pos, s.geo, thr, rng, |wl| {
+            l += next_event(scene, s.pos, s.geo, thr, env_rotation, rng, |wl| {
                 let (f, pdf) = bsdf.eval(wl);
                 (f, pdf * keep)
             });
@@ -1020,8 +1143,9 @@ fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings,
         } else if bsdf.p_walk > 0.0 && rng.next() < bsdf.p_walk {
             let Some((exit, out, w)) = random_walk(scene, &s, rng) else { break };
             thr *= bsdf.walk_albedo * w / bsdf.p_walk;
-            // The light leaves the exit point like a Lambertian emitter.
-            l += next_event(scene, exit, out, thr, rng, |wl| {
+
+            // The light leaves the exit point like a Lambertian emitter
+            l += next_event(scene, exit, out, thr, env_rotation, rng, |wl| {
                 let c = wl.dot(out).max(0.0) / PI;
                 (Vec3::splat(c), c)
             });
@@ -1035,6 +1159,7 @@ fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings,
             if pdf <= 0.0 {
                 break;
             }
+
             thr *= f / (pdf * keep);
             brdf_pdf = Some(pdf * keep);
             o = s.pos;
@@ -1045,6 +1170,7 @@ fn trace(scene: &TraceScene, mut o: Vec3, mut d: Vec3, settings: &TraceSettings,
             if rng.next() > p {
                 break;
             }
+
             thr /= p;
         }
         let side = if wi.dot(geo) >= 0.0 { 1.0 } else { -1.0 };
@@ -1076,18 +1202,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_trace_keeps_a_size_above_8192_and_reports_one_beyond_memory() {
+        let wide = Tracer::try_new(9000, 1).unwrap();
+
+        assert_eq!((wide.width, wide.height), (9000, 1), "no side is clamped");
+        assert!(Tracer::try_new(u32::MAX, u32::MAX).is_err(), "too large for memory is an error, not an abort");
+    }
+
+    #[test]
     fn renders_the_mesh_over_the_backdrop_and_converges() {
         let s = scene("Studio Soft");
         let mut tr = Tracer::new(48, 32);
+
         for _ in 0..8 {
             tr.pass(&s, &camera(), &TraceSettings::default());
         }
+
         assert_eq!(tr.samples, 8);
-        let d = TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: false };
-        let img = tr.rgba8(&d);
+        let display =
+            TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: false, background: crate::DEFAULT_BACKGROUND, effects: Default::default() };
+        let img = tr.rgba8(&display);
+
         assert_eq!(img.len(), 48 * 32 * 4);
         let px = |x: usize, y: usize| &img[(y * 48 + x) * 4..(y * 48 + x) * 4 + 3];
-        // The sphere (default material, lit by the studio) is brighter than the dark backdrop corner.
+
+        // The sphere (default material, lit by the studio) is brighter than the dark backdrop corner
         let center: u32 = px(24, 16).iter().map(|v| *v as u32).sum();
         let corner: u32 = px(0, 0).iter().map(|v| *v as u32).sum();
         assert!(center > corner + 60, "center {center} corner {corner}");
@@ -1095,11 +1234,51 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_tracer_turns_the_environment_with_the_camera_when_aligned_to_it() {
+        // The environment shows as the background, so the whole image follows its turn
+        let view = |camera_aligned: bool, yaw: f32| {
+            let mut s = scene("Sunset");
+            s.env_camera = camera_aligned;
+            let mut cam = camera();
+            cam.set_angles(yaw, 0.0);
+            let mut tr = Tracer::new(24, 12);
+
+            tr.pass(&s, &cam, &TraceSettings::default());
+            tr.rgba8(&TraceDisplay {
+                exposure: 1.0,
+                aces: true,
+                env_opacity: 1.0,
+                denoise: false,
+                background: crate::DEFAULT_BACKGROUND,
+                effects: Default::default(),
+            })
+        };
+        let difference = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as f32).sum::<f32>() / a.len() as f32;
+
+        let world = difference(&view(false, 0.0), &view(false, 1.8));
+        let camera_aligned = difference(&view(true, 0.0), &view(true, 1.8));
+
+        assert!(world > 3.0, "World: the environment stays put ({world})");
+        assert!(camera_aligned < world / 3.0, "Camera: the environment turns with the view ({camera_aligned} against {world})");
+    }
+
+    #[test]
     fn environment_shows_behind_the_mesh_with_opacity() {
         let s = scene("Overcast");
         let mut tr = Tracer::new(16, 8);
         tr.pass(&s, &camera(), &TraceSettings::default());
-        let corner = |opacity: f32| tr.rgba8(&TraceDisplay { exposure: 1.0, aces: true, env_opacity: opacity, denoise: false })[0];
+
+        let corner = |opacity: f32| {
+            tr.rgba8(&TraceDisplay {
+                exposure: 1.0,
+                aces: true,
+                env_opacity: opacity,
+                denoise: false,
+                background: crate::DEFAULT_BACKGROUND,
+                effects: Default::default(),
+            })[0]
+        };
+
         assert!(corner(1.0) > corner(0.0) + 40);
     }
 
@@ -1112,8 +1291,15 @@ mod tests {
             let n = 40_000;
             let mut sum = Vec3::ZERO;
             for _ in 0..n {
-                sum += trace(s, Vec3::new(0.3, 0.4, 4.0), Vec3::new(-0.07, -0.1, -1.0).normalize(), &TraceSettings { bounces: 3 }, &mut rng)
-                    .map_or(Vec3::ZERO, |s| s.radiance);
+                sum += trace(
+                    s,
+                    Vec3::new(0.3, 0.4, 4.0),
+                    Vec3::new(-0.07, -0.1, -1.0).normalize(),
+                    &TraceSettings { bounces: 3 },
+                    s.env_rotation.sin_cos(),
+                    &mut rng,
+                )
+                .map_or(Vec3::ZERO, |s| s.radiance);
             }
             sum / n as f32
         };
@@ -1125,7 +1311,9 @@ mod tests {
     fn passes_split_into_row_slices_match_whole_passes() {
         let s = scene("Studio Soft");
         let (mut whole, mut sliced) = (Tracer::new(40, 30), Tracer::new(40, 30));
-        let d = TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: false };
+        let display =
+            TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: false, background: crate::DEFAULT_BACKGROUND, effects: Default::default() };
+
         for _ in 0..2 {
             whole.pass(&s, &camera(), &TraceSettings::default());
             let mut done = false;
@@ -1133,20 +1321,38 @@ mod tests {
                 done = sliced.pass_rows(&s, &camera(), &TraceSettings::default(), 7);
             }
         }
+
         assert_eq!(sliced.samples, 2);
-        assert_eq!(whole.rgba8(&d), sliced.rgba8(&d));
+        assert_eq!(whole.rgba8(&display), sliced.rgba8(&display));
     }
 
     #[test]
     fn denoising_lowers_noise_and_keeps_the_mean() {
         let s = scene("Studio Contrast");
         let mut tr = Tracer::new(64, 48);
+
         for _ in 0..4 {
             tr.pass(&s, &camera(), &TraceSettings::default());
         }
-        let raw = tr.rgba8(&TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: false });
-        let clean = tr.rgba8(&TraceDisplay { exposure: 1.0, aces: true, env_opacity: 0.0, denoise: true });
-        // Neighbour differences inside the ball (rows 18..30, columns 26..38) drop; the mean stays.
+
+        let raw = tr.rgba8(&TraceDisplay {
+            exposure: 1.0,
+            aces: true,
+            env_opacity: 0.0,
+            denoise: false,
+            background: crate::DEFAULT_BACKGROUND,
+            effects: Default::default(),
+        });
+        let clean = tr.rgba8(&TraceDisplay {
+            exposure: 1.0,
+            aces: true,
+            env_opacity: 0.0,
+            denoise: true,
+            background: crate::DEFAULT_BACKGROUND,
+            effects: Default::default(),
+        });
+
+        // Neighbour differences inside the ball (rows 18..30, columns 26..38) drop; the mean stays
         let stats = |img: &[u8]| {
             let px = |x: usize, y: usize| img[(y * 64 + x) * 4] as f32;
             let (mut diff, mut sum, mut n) = (0.0, 0.0, 0.0);
@@ -1181,7 +1387,72 @@ mod tests {
                 }
             }
         }
-        TraceScene::new(mesh, bvh, vec![TraceSet { material: 0, composite, height_strength: 0.0 }], env, 0.0)
+        TraceScene::new(
+            mesh,
+            bvh,
+            vec![TraceSet {
+                material: 0,
+                composite,
+                height_strength: 0.0,
+                height_y_factor: 1.0,
+                height_in_normal: true,
+                height_to_normal: texturecraft_core::HeightToNormalMethod::Smooth,
+            }],
+            env,
+            0.0,
+        )
+    }
+
+    /// How far the shaded normal of a plane leans from straight up under a height ramp along x or along y over `texture_set`'s atlas
+    fn ramp_tilt(texture_set: &texturecraft_core::TextureSet, along_x: bool) -> f32 {
+        let mesh = Arc::new(primitives::plane(2.0, 1));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let ((width, height), (block_width, block_height)) = (texture_set.size(), texture_set.block_size());
+        let mut composite = Composite::with_size(&[Channel::Height], width, height);
+        let img = composite.channels.get_mut(&Channel::Height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                // The same rise per block side along either side
+                let rise = if along_x { x as f32 / block_width as f32 } else { y as f32 / block_height as f32 };
+                img.set(x, y, &[texturecraft_texel::to_u16(rise * 0.5)]);
+            }
+        }
+        let set = TraceSet {
+            material: 0,
+            composite,
+            height_strength: texture_set.atlas_height_strength(),
+            height_y_factor: texture_set.atlas_height_y_factor(),
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        };
+        let env = Arc::new(EnvImage { width: 8, height: 4, data: vec![[1.0; 3]; 32] });
+        let s = TraceScene::new(mesh, bvh, vec![set], env, 0.0);
+        let (o, d) = (Vec3::new(0.1, 1.0, 0.1), Vec3::NEG_Y);
+        let hit = s.bvh.closest(o, d, f32::MAX).unwrap();
+        let surf = surface(&s, hit.tri, hit.u, hit.v, o, d, hit.t).unwrap();
+        surf.n.angle_between(Vec3::Y)
+    }
+
+    #[test]
+    fn a_wide_set_tilts_the_normal_alike_for_the_same_rise_along_either_side() {
+        let mut wide = texturecraft_core::TextureSet::new("wide", 0, 128);
+        wide.set_size(128, 64);
+
+        let (across, down) = (ramp_tilt(&wide, true), ramp_tilt(&wide, false));
+
+        assert!(across > 0.05, "the ramp tilts the normal: {across}");
+        assert!((across - down).abs() < 0.1 * across, "across {across} down {down}");
+    }
+
+    #[test]
+    fn a_uv_tile_row_tilts_the_normal_alike_for_the_same_rise_along_either_side_of_a_tile() {
+        let mut row = texturecraft_core::TextureSet::new("row", 0, 64);
+        row.uv_tiles = vec![1001, 1002];
+
+        let (across, down) = (ramp_tilt(&row, true), ramp_tilt(&row, false));
+
+        assert!(across > 0.05, "the ramp tilts the normal: {across}");
+        assert!((across - down).abs() < 0.1 * across, "across {across} down {down}");
     }
 
     /// Mean radiance of parallel rays over the whole disc of the sphere (grazing hits included)
@@ -1196,7 +1467,9 @@ mod tests {
             if x * x + y * y > 0.97 {
                 continue;
             }
-            sum += trace(&s, Vec3::new(x, y, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, &mut rng).map_or(Vec3::ZERO, |s| s.radiance);
+
+            sum += trace(&s, Vec3::new(x, y, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, s.env_rotation.sin_cos(), &mut rng)
+                .map_or(Vec3::ZERO, |s| s.radiance);
             n += 1;
         }
         sum / n as f32
@@ -1225,8 +1498,7 @@ mod tests {
 
     #[test]
     fn lobes_sample_and_evaluate_consistently() {
-        // Light sampling and BRDF sampling (MIS) against BRDF sampling alone: equal means only
-        // when every lobe's density matches what it samples.
+        // Equal MIS and BSDF-only means require every lobe's density to match its sampling
         use Channel::*;
         let env = Arc::new(crate::ibl::environment("Studio Soft", 128));
         let lit = material_scene(
@@ -1249,8 +1521,15 @@ mod tests {
             let n = 100_000;
             let mut sum = Vec3::ZERO;
             for _ in 0..n {
-                sum += trace(s, Vec3::new(0.3, 0.4, 4.0), Vec3::new(-0.07, -0.1, -1.0).normalize(), &TraceSettings { bounces: 3 }, &mut rng)
-                    .map_or(Vec3::ZERO, |s| s.radiance);
+                sum += trace(
+                    s,
+                    Vec3::new(0.3, 0.4, 4.0),
+                    Vec3::new(-0.07, -0.1, -1.0).normalize(),
+                    &TraceSettings { bounces: 3 },
+                    s.env_rotation.sin_cos(),
+                    &mut rng,
+                )
+                .map_or(Vec3::ZERO, |s| s.radiance);
             }
             sum / n as f32
         };
@@ -1284,7 +1563,7 @@ mod tests {
 
     #[test]
     fn white_furnace_keeps_energy_bounded() {
-        // A uniform white environment: a white diffuse sphere must not exceed the environment.
+        // A uniform white environment: a white diffuse sphere must not exceed the environment
         let mesh = Arc::new(primitives::sphere(1.0, 24, 12));
         let bvh = Arc::new(Bvh::new(&mesh));
         let env = Arc::new(EnvImage { width: 8, height: 4, data: vec![[1.0; 3]; 32] });
@@ -1293,7 +1572,8 @@ mod tests {
         let mut sum = Vec3::ZERO;
         let n = 4000;
         for _ in 0..n {
-            sum += trace(&s, Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, &mut rng).map_or(Vec3::ZERO, |s| s.radiance);
+            sum += trace(&s, Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, s.env_rotation.sin_cos(), &mut rng)
+                .map_or(Vec3::ZERO, |s| s.radiance);
         }
         let avg = sum / n as f32;
         assert!(avg.max_element() <= 1.05 && avg.min_element() > 0.3, "{avg}");
@@ -1317,7 +1597,12 @@ mod tests {
         let s = material_scene(Arc::new(EnvImage { width: w, height: h, data }), values);
         let mut rng = Rng::new(3, 1, 4);
         let n = 2000;
-        (0..n).map(|_| trace(&s, Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z, &TraceSettings::default(), &mut rng).map_or(Vec3::ZERO, |s| s.radiance)).sum::<Vec3>()
+        (0..n)
+            .map(|_| {
+                trace(&s, Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z, &TraceSettings::default(), s.env_rotation.sin_cos(), &mut rng)
+                    .map_or(Vec3::ZERO, |s| s.radiance)
+            })
+            .sum::<Vec3>()
             / n as f32
     }
 
@@ -1346,5 +1631,150 @@ mod tests {
         let (pinhole, focused, blurred) = (soft_edge(None), soft_edge(Some([4.0 - 0.25, 0.1])), soft_edge(Some([20.0, 0.1])));
         assert!(blurred > 3 * pinhole.max(10), "out of focus: {pinhole} -> {blurred} edge pixels");
         assert!(focused < pinhole + pinhole / 2 + 10, "the silhouette (about the focus depth) stays sharp: {pinhole} -> {focused}");
+    }
+
+    /// Specular Level 0.5 stands for OpenPBR's default specular weight of 1
+    const OPENPBR_DEFAULT_SPECULAR_LEVEL: f32 = 0.5;
+    /// A non-default IOR for the opt-in comparisons
+    const DENSE_IOR: f32 = 1.8;
+    /// The 32-bit export and the shading read the same 16-bit texel: only float rounding separates them
+    const F0_TOLERANCE: f32 = 1e-5;
+
+    /// One texture set holding a uniform dielectric with both shader models' channels.
+    fn dielectric_composite() -> Composite {
+        use Channel::*;
+        let values = [
+            (BaseColor, [0.1; 3]),
+            (Metallic, [0.0; 3]),
+            (Roughness, [0.3; 3]),
+            (SpecularLevel, [OPENPBR_DEFAULT_SPECULAR_LEVEL; 3]),
+            (Specular, [0.3, 0.2, 0.1]),
+            (Glossiness, [0.7; 3]),
+        ];
+        let channels: Vec<Channel> = values.iter().map(|(channel, _)| *channel).collect();
+        let mut composite = Composite::new(&channels, 8);
+        for (channel, value) in values {
+            let raw: Vec<u16> = value[..channel.components()].iter().map(|v| texturecraft_texel::to_u16(*v)).collect();
+            let image = composite.channels.get_mut(&channel).unwrap();
+            for y in 0..8 {
+                for x in 0..8 {
+                    image.set(x, y, &raw);
+                }
+            }
+        }
+        composite
+    }
+
+    /// A sphere covered by [`dielectric_composite`] under `display`.
+    fn dielectric_scene(display: &DisplaySettings) -> TraceScene {
+        let mesh = Arc::new(primitives::sphere(1.0, 32, 16));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let sets = vec![TraceSet {
+            material: 0,
+            composite: dielectric_composite(),
+            height_strength: 0.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        }];
+        TraceScene::for_display_env(mesh, bvh, sets, display, Arc::new(crate::ibl::environment("Studio Soft", 32)))
+    }
+
+    /// The F0 the CPU tracer shades the sphere's front with.
+    fn shaded_f0(display: &DisplaySettings) -> Vec3 {
+        let scene = dielectric_scene(display);
+        let (origin, direction) = (Vec3::new(0.0, 0.0, 4.0), Vec3::NEG_Z);
+        let hit = scene.bvh.closest(origin, direction, f32::MAX).unwrap();
+        surface(&scene, hit.tri, hit.u, hit.v, origin, direction, hit.t).unwrap().f0
+    }
+
+    #[test]
+    fn height_normals_sample_across_both_texture_edges() {
+        let mut mesh = primitives::plane(1.0, 1);
+        mesh.uvs.fill(Vec2::ZERO);
+        let mesh = Arc::new(mesh);
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let mut composite = Composite::with_size(&[Channel::Height], 4, 5);
+        let height = composite.channels.get_mut(&Channel::Height).unwrap();
+        height.set(3, 0, &[u16::MAX]);
+        height.set(0, 4, &[u16::MAX]);
+        let sets = vec![TraceSet {
+            material: 0,
+            composite,
+            height_strength: 1.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        }];
+        let scene = TraceScene::new(mesh, bvh, sets, Arc::new(crate::ibl::environment("Studio Soft", 8)), 0.0);
+
+        let normal = surface(&scene, 0, 0.25, 0.25, Vec3::Y, Vec3::NEG_Y, 1.0).unwrap().n;
+
+        assert!(normal.x.abs() > f32::EPSILON && normal.z.abs() > f32::EPSILON, "the opposite edges tilt both axes: {normal}");
+    }
+
+    /// The F0 map a 32-bit float export writes for [`dielectric_composite`] under `display`.
+    fn exported_f0(display: &DisplaySettings) -> f32 {
+        use texturecraft_formats::{Dest, ExportInput, ExportOptions, ExportPreset, FileFormat, MapSpec, SourceRef, VirtualMap};
+
+        let composite = dielectric_composite();
+        let mut project = texturecraft_core::Project::new("F0", "builtin:sphere");
+        let mut set = texturecraft_core::TextureSet::new("Set", 0, composite.resolution);
+        set.channels = composite.channels.keys().map(|channel| (*channel, texturecraft_core::ChannelFormat::default_for(*channel))).collect();
+        project.texture_sets.push(set);
+        project.display = display.clone();
+        let coverage = vec![true; (composite.resolution * composite.resolution) as usize];
+        let input =
+            ExportInput { project: &project, ts: 0, composite: &composite, baked: &Default::default(), coverage: &coverage, seams: None, mesh_name: "sphere" };
+        let f0 = |component| SourceRef::Virtual { map: VirtualMap::F0, component };
+        let channels = vec![(Dest::R, f0(0)), (Dest::G, f0(1)), (Dest::B, f0(2))];
+        let map = MapSpec { file: "f0".into(), format: FileFormat::Exr, bit_depth: 32, channels, inverted: Vec::new() };
+        let options = ExportOptions::new(ExportPreset { name: "F0".into(), maps: vec![map] });
+
+        let files = texturecraft_formats::render_maps(&input, &options).unwrap();
+
+        let image = image::load_from_memory_with_format(&files[0].bytes, image::ImageFormat::OpenExr).unwrap().to_rgb32f();
+        image.get_pixel(4, 4)[0]
+    }
+
+    fn ior_display(ior: f32, ior_specular: bool, spec_gloss: bool) -> DisplaySettings {
+        DisplaySettings { ior, ior_specular, spec_gloss, ..DisplaySettings::default() }
+    }
+
+    #[test]
+    fn exported_f0_matches_the_metallic_roughness_shading_in_both_modes() {
+        let (legacy, opt_in) = (ior_display(DENSE_IOR, false, false), ior_display(DENSE_IOR, true, false));
+
+        // OpenPBR: at specular weight 1 the dielectric F0 is the Fresnel reflectance of the IOR
+        let fresnel = ((DENSE_IOR - 1.0) / (DENSE_IOR + 1.0)).powi(2);
+
+        let (legacy_shaded, legacy_exported) = (shaded_f0(&legacy), exported_f0(&legacy));
+        let (opt_in_shaded, opt_in_exported) = (shaded_f0(&opt_in), exported_f0(&opt_in));
+        let default_ior_shaded = shaded_f0(&ior_display(1.5, true, false));
+
+        for (mode, shaded, exported) in [("legacy", legacy_shaded, legacy_exported), ("IOR", opt_in_shaded, opt_in_exported)] {
+            assert!(shaded.abs_diff_eq(Vec3::splat(exported), F0_TOLERANCE), "{mode}: shaded {shaded}, exported {exported}");
+        }
+        assert!((legacy_exported - LEGACY_DIELECTRIC_F0_SCALE * OPENPBR_DEFAULT_SPECULAR_LEVEL).abs() < F0_TOLERANCE, "legacy {legacy_exported}");
+        assert!((opt_in_exported - fresnel).abs() < F0_TOLERANCE, "IOR {DENSE_IOR}: {opt_in_exported}, Fresnel {fresnel}");
+        assert!(opt_in_exported > legacy_exported, "IOR {DENSE_IOR} reflects more than the legacy 1.5 equivalent");
+        assert!(default_ior_shaded.abs_diff_eq(legacy_shaded, F0_TOLERANCE), "IOR 1.5 keeps the legacy reflectance: {default_ior_shaded}");
+    }
+
+    #[test]
+    fn specular_glossiness_shading_ignores_the_ior_specular_setting() {
+        let (off, on) = (ior_display(DENSE_IOR, false, true), ior_display(DENSE_IOR, true, true));
+        let render = |display: &DisplaySettings| {
+            let (scene, mut tracer) = (dielectric_scene(display), Tracer::new(24, 16));
+            for _ in 0..2 {
+                tracer.pass(&scene, &camera(), &TraceSettings::default());
+            }
+            tracer.rgba8(&TraceDisplay::from_display(display))
+        };
+
+        let (off_f0, on_f0) = (shaded_f0(&off), shaded_f0(&on));
+
+        assert_eq!(on_f0, off_f0, "the Specular color gives F0");
+        assert_eq!(render(&on), render(&off));
     }
 }

@@ -269,13 +269,15 @@ fn tiled_import_uses_new_images_when_resource_names_collide() {
 }
 
 #[test]
-fn too_many_files_are_rejected_before_reading_any() {
+fn any_number_of_files_is_matched() {
     let mut session = session();
-    let files = vec![json!({"path": "Ball_ao.png"}); 513];
-    let error = execute(&mut session, "textureSet.meshMap.import", &json!({"files": files})).unwrap_err().to_string();
-    assert!(error.contains("at most 512 files"), "{error}");
+
+    // Above the 512 files an import once took; none names a mesh map, so none is read
+    let files: Vec<_> = (0..513).map(|index| json!({"path": format!("notes_{index}.txt")})).collect();
+    let reply = execute(&mut session, "textureSet.meshMap.import", &json!({"files": files})).unwrap();
+
+    assert_eq!(reply["unmatched"].as_array().map(Vec::len), Some(files.len()));
     assert!(session.doc.resources.is_empty());
-    assert!(!session.modified);
 }
 
 #[test]

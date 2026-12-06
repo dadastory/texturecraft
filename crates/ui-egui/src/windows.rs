@@ -1,781 +1,336 @@
-//! Floating windows and dockable display, shader, history and log panels
+//! The app's dialogs and the file actions that need a picker
 
-use egui::{Color32, RichText, Ui, vec2};
-use egui_phosphor::regular as ic;
+use craft::ui::dialog::{
+    CloseAnswer, CloseScope, DialogId, DialogResult, HeldOk, HoldsOk as _, HostedUnsavedChangesDialog, PromptChoice, StackDialog as _, StandardPrompt,
+    UnsavedChangesDialog,
+};
+use craft::ui::patterns::form_dialogs::{AboutInfo, AboutLayout, AboutLink, Credits, HostedAbout};
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
-use texturecraft_engine::core::ToneMapping;
-use texturecraft_engine::core::project::ENV_RESOURCE_PREFIX;
-use texturecraft_engine::geom::primitives::BUILTINS;
-use texturecraft_render::ibl::ENVIRONMENTS;
 
 use crate::TextureCraftApp;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::file_dialogs::{Bound, FileDialog};
-use crate::i18n::LANGUAGES;
+use crate::file_dialogs::Bound;
 use crate::i18n::{tr, trf};
-use crate::new_project_advanced::COMBO_WIDTH;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::state::Mode;
-use crate::theme::{Accent, Brightness, Tokens, caption};
-use crate::widgets::{color_swatch, combo, icon_button, primary_button, section, slider};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::host::PickRequest;
 
-pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    start(app, ctx);
-    new_project(app, ctx);
-    about(app, ctx);
-    settings(app, ctx);
-    crate::keymap::window(app, ctx);
-    crate::windows::export(app, ctx);
+/// The app's windows and dialogs for one pass, before the dialog host runs.
+pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+
+    // The windows wait while a project loads, so the status bar's Cancel stays reachable; they come back once it is
+    // open or the load ended
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.loading() {
+        return;
+    }
+
+    crate::new_project_advanced::poll(app, &ctx);
+    about_links(app, &ctx);
+    crate::settings_window::show(app, ui);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::project_config::poll(app, &ctx);
+        crate::import_resources::show(app, ui);
+        crate::resources_updater::show(app, ui);
+        crate::autosave_recovery::show(app, ui);
+    }
+    crate::export_window::show(app, ui);
+    crate::mesh_export_options::show(app, ui);
     #[cfg(target_arch = "wasm32")]
-    export_mesh(app, ctx);
-    unsaved(app, ctx);
+    export_mesh(app, ui);
+    crate::pbr_import::poll(app);
+    reset_ui(app);
+    crate::named_layouts::show(app, ui);
+    crate::generator_preview_window::show(app, ui);
 }
 
-/// Hold `then` (quitting, opening or closing a project) behind the unsaved-changes dialog when
-/// the project has unsaved changes; false when it can go ahead now.
+/// Tells the Reset UI question apart from the app's other standard prompts on the dialog host.
+const RESET_UI_PROMPT: &str = "reset-ui";
+
+/// Window ▸ Reset UI asks first; a repeated ask while the question is open opens no second one.
+pub(crate) fn ask_reset_ui(app: &mut TextureCraftApp, ctx: &egui::Context) {
+    let prompt = StandardPrompt::custom(
+        tr("Reset the panels, view settings and interface language to their defaults? Other preferences and shortcuts stay.").to_owned(),
+    )
+    .instance(RESET_UI_PROMPT)
+    .title(tr("Reset UI").to_owned())
+    .button(PromptChoice::Proceed, tr("Reset").to_owned())
+    .button(PromptChoice::Cancel, tr("Cancel").to_owned());
+    // From inside the pass, so the dialog holds the window from this pass
+    let _ = app.framework_dialogs.open_unless_open_in(ctx, prompt);
+}
+
+/// Applies the Reset UI answer the dialog host kept from its last pass.
+fn reset_ui(app: &mut TextureCraftApp) {
+    // The host knows the question by the id its kind and instance give it
+    let id: DialogId = StandardPrompt::custom(String::new()).instance(RESET_UI_PROMPT).id();
+    if let Some(DialogResult::Ok(answer)) = app.framework_dialogs.take_by_id::<StandardPrompt>(id)
+        && matches!(answer.choice, PromptChoice::Proceed)
+    {
+        app.ui.reset_ui();
+    }
+}
+
+/// Help ▸ About.
+pub(crate) fn open_about(app: &mut TextureCraftApp, ctx: &egui::Context) {
+    let name = crate::os_window::name();
+    let version = trf("Version {version}", &[("version", &crate::os_window::display_version())]);
+    let blurb = format!(
+        "{}\n{}",
+        tr("3D texture painting: layers, masks, smart materials, mesh map baking and export."),
+        tr("Free and open source (MIT OR Apache-2.0), written in Rust.")
+    );
+    // PLAN: HostedAbout titles the dialog from `app_name` with the framework's own words, so the app's translated
+    // "About TextureCraft" title (and a Nightly window's "About {app}") has no place to go; the framework's About title
+    // names the app the same way.
+    let info = AboutInfo::new(name.to_string(), blurb, version)
+        .community(AboutLink::new(tr("Join the ArtCraft community on Discord").to_owned(), "https://discord.gg/artcraft"))
+        .links([AboutLink::new("getartcraft.com/apps/texturecraft".to_owned(), "https://getartcraft.com/apps/texturecraft")])
+        .built_with(tr("Made by the ArtCraft team and community.").to_owned());
+    let _ = app.framework_dialogs.open_unless_open_in(ctx, HostedAbout::new(info, Credits::default()).layout(AboutLayout::Column));
+}
+
+/// Opens the link the About dialog's user activated, and lets its answer go once it closed.
+fn about_links(app: &mut TextureCraftApp, ctx: &egui::Context) {
+    if let Some(url) = app.framework_dialogs.get_mut::<HostedAbout>().and_then(HostedAbout::take_link) {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+    let _ = app.framework_dialogs.take::<HostedAbout>();
+}
+
+fn discard_replaced_prompt(app: &mut TextureCraftApp) {
+    if app.prompt_project_id == app.session.project_id {
+        return;
+    }
+
+    app.prompt_project_id = app.session.project_id;
+    app.ui.windows.unsaved = None;
+    app.ui.windows.bake_running = None;
+    // The questions name the replaced project; they close at the host's next run as closed from outside
+    if let Some(id) = app.framework_dialogs.get_mut::<HostedUnsavedChangesDialog>().map(|dialog| dialog.id()) {
+        app.framework_dialogs.close_by_id(id);
+    }
+    crate::bake_running::close_prompt(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.saving_for_prompt = false;
+        app.prompt_saved = false;
+    }
+}
+
+/// Hold `then` (quitting, opening, creating or closing a project) behind the bake-running question, then the unsaved-changes one; false when it can go ahead now
 pub(crate) fn ask_to_save(app: &mut TextureCraftApp, then: crate::state::Unsaved) -> bool {
+    discard_replaced_prompt(app);
+    if crate::bake_running::ask_to_stop(app, &then) {
+        return true;
+    }
+
     if app.session.modified {
         app.ui.windows.unsaved = Some(then);
     }
+
     app.session.modified
 }
 
-/// The close decision, once per frame in `logic` (which also runs while the window is minimized):
-/// a close with unsaved changes waits on the dialog, in a window brought back so it can be
-/// answered. A close nothing holds open quits through the platform's own path (craft-quit).
-pub(crate) fn close_request(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    let closing = ctx.input(|i| i.viewport().close_requested());
-    // A stroke still open at the close, or released in this frame, is a change to ask about.
-    if closing
-        && app.session.stroke_active()
+/// The close decision, which the runtime asks for when the root window was asked to close (it runs in `logic`,
+/// also while the window is minimized): a close with unsaved changes waits on the dialog (`true`), and the runtime
+/// brings the window back so it can be answered. A close nothing holds open goes ahead through the platform's own
+/// quit.
+pub(crate) fn close_requested(app: &mut TextureCraftApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.paint_release.pending() {
+        app.quit_after_stroke = Some(app.session.project_id);
+        return true;
+    }
+
+    // An open stroke may contain unsaved changes
+    if app.session.stroke_active()
         && let Err(error) = app.session.end_stroke()
     {
         app.toast(error.to_string(), true);
     }
-    if closing && ask_to_save(app, crate::state::Unsaved::Quit) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        if ctx.input(|i| i.viewport().minimized == Some(true)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    app.cancel_load();
+
+    let prompted = ask_to_save(app, crate::state::Unsaved::Quit);
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.hold_close_for_save() {
+        return true;
     }
-    craft_quit::on_close_request(ctx);
+
+    prompted
 }
 
-/// Quitting, opening or closing a project with unsaved changes asks whether to save them first
-/// (in the browser, Save downloads the project).
-fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
+/// Quitting, opening, creating or closing a project with unsaved changes asks whether to save them first
+/// (in the browser, Save downloads the project); a running bake asks first whether to stop it. Save is the question's
+/// held reply: it starts the save, and the question closes with it only once that save wrote the changes. It runs
+/// after the dialog host, so a reply acts in the pass that gives it; a question it opens shows from the next pass,
+/// which it asks for.
+pub(crate) fn unsaved(app: &mut TextureCraftApp, ctx: &egui::Context) {
     use crate::state::Unsaved;
 
-    let Some(pending) = app.ui.windows.unsaved.clone() else { return };
+    discard_replaced_prompt(app);
+    crate::bake_running::show(app, ctx);
 
+    // A question the host closed from outside (automation's cancel) answers Cancel; a replaced project's already
+    // cleared `unsaved`, so its closing finds nothing pending below
+    let answer = app.framework_dialogs.take::<HostedUnsavedChangesDialog>().map(|result| result.ok().map_or(CloseAnswer::Cancel, |answer| answer.answer));
+    let Some(pending) = app.ui.windows.unsaved.clone() else {
+        // The wait ended elsewhere (a save that let the close go on): the question goes with it
+        if app.framework_dialogs.cancel::<HostedUnsavedChangesDialog>(ctx) {
+            let _ = app.framework_dialogs.take::<HostedUnsavedChangesDialog>();
+        }
+        return;
+    };
+
+    match answer {
+        Some(CloseAnswer::Cancel) => {
+            cancel_prompt(app, &pending);
+            return;
+        }
+        Some(CloseAnswer::DontSave) => {
+            // The current document stays modified until its replacement, read on a worker, has opened
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(pending, Unsaved::Open(_) | Unsaved::OpenDropped { .. } | Unsaved::Recover { .. } | Unsaved::CreateProject(_)) {
+                finish_prompt(app, ctx, pending, false);
+                return;
+            }
+
+            // Going ahead anyway: the changes are let go
+            let discard_after_create = matches!(pending, Unsaved::CreateProject(_)) && app.session.modified;
+            app.session.modified = false;
+            finish_prompt(app, ctx, pending, discard_after_create);
+            return;
+        }
+        Some(CloseAnswer::Save) if !app.session.modified => {
+            finish_prompt(app, ctx, pending, false);
+            return;
+        }
+        // A change that landed after the save keeps the question: it opens again below
+        Some(CloseAnswer::Save) | None => {}
+    }
+
+    // The replies wait for any save the question did not start, as for its own
     #[cfg(not(target_arch = "wasm32"))]
-    let (waiting_for_save, saved_by_dialog) = (app.saving_for_prompt, std::mem::take(&mut app.prompt_saved));
+    let (busy, saved_by_dialog) = (app.saving_for_prompt || app.save_job.is_some(), std::mem::take(&mut app.prompt_saved));
     #[cfg(target_arch = "wasm32")]
-    let (waiting_for_save, saved_by_dialog) = (false, false);
+    let (busy, saved_by_dialog) = (false, false);
 
-    let mut open = true;
-    let mut save_first = None;
-    let mut cancel = false;
-    let question_args: [(&str, &dyn std::fmt::Display); 1] = [("name", &app.session.doc.project.name)];
-    let question = if pending == Unsaved::Quit {
-        trf("Save the changes to {name} before closing?", &question_args)
-    } else {
-        trf("Save the changes to {name} first?", &question_args)
+    if !app.framework_dialogs.is_open::<HostedUnsavedChangesDialog>() {
+        let scope = if pending == Unsaved::Quit { CloseScope::Quit } else { CloseScope::Close };
+        let question = UnsavedChangesDialog::new(scope, app.session.doc.project.name.clone());
+        app.framework_dialogs.open(HostedUnsavedChangesDialog::new(question).held_ok());
+        ctx.request_repaint();
+    }
+
+    let save_asked = {
+        let Some(dialog) = app.framework_dialogs.get_mut::<HostedUnsavedChangesDialog>() else { return };
+        dialog.hold(busy);
+        let save_asked = dialog.take_ok().is_some();
+        let waiting = matches!(dialog.held_state(), Some(HeldOk::Waiting));
+        if waiting && saved_by_dialog {
+            dialog.answer_ok(Ok(()));
+        } else if waiting && !save_asked && !busy {
+            // A cancelled picker, a refused start, a Save a Copy or a change after the save: the replies answer again
+            dialog.withdraw_ok();
+        }
+        save_asked
     };
-    dialog("unsaved", tr("Unsaved changes"), &mut open).show(ctx, |ui| {
-        ui.label(question);
-        ui.add_space(8.0);
-
-        // One row keeps the window to its contents; a bare right-to-left layout fills the screen height
-        ui.horizontal(|ui| {
-            // The answers wait while the Save dialog is open
-            ui.add_enabled_ui(!waiting_for_save, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button(ui, tr("Save"))).clicked() {
-                        save_first = Some(true);
-                    }
-                    if ui.button(tr("Don't save")).clicked() {
-                        save_first = Some(false);
-                    }
-                    if ui.button(tr("Cancel")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        });
-    });
-    if !open || cancel {
-        app.ui.windows.unsaved = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            app.saving_for_prompt = false;
-        }
-    }
-
-    match save_first {
-        Some(true) => {
-            // An untitled project is saved from a dialog that answers on a later frame
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                app.saving_for_prompt = app.session.path.is_none();
-            }
-            file_action(app, ctx, "file.save");
-        }
-        // Going ahead anyway: the changes are let go
-        Some(false) => app.session.modified = false,
-        None if saved_by_dialog => {}
-        None => return,
-    }
-
-    // A canceled or failed save keeps the project and this dialog open
-    if app.session.modified {
-        return;
-    }
-    app.ui.windows.unsaved = None;
-    match pending {
-        Unsaved::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-        Unsaved::Command(id) => crate::menus::invoke(app, ctx, &id),
-        #[cfg(not(target_arch = "wasm32"))]
-        Unsaved::Open(path) => open_path(app, &path),
-        Unsaved::Load(name, bytes) => crate::web_files::load(app, &name, std::sync::Arc::unwrap_or_clone(bytes)),
-    }
-}
-
-/// A titled tool window; `id` keeps its place across UI languages.
-pub(crate) fn window<'a>(id: &str, title: &str, open: &'a mut bool) -> egui::Window<'a> {
-    egui::Window::new(RichText::new(title).font(crate::theme::semibold(13.0)).strong())
-        .id(egui::Id::unique(id))
-        .open(open)
-        .resizable(true)
-        .collapsible(false)
-        .default_width(300.0)
-}
-
-/// A centered dialog; `id` keeps its place across UI languages.
-fn dialog<'a>(id: &str, title: &str, open: &'a mut bool) -> egui::Window<'a> {
-    egui::Window::new(title.to_owned())
-        .id(egui::Id::unique(id))
-        .open(open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-}
-
-/// The Display Settings panel body (a dock tab).
-pub(crate) fn display(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let ctx = ui.ctx().clone();
-    let mut d = app.session.doc.project.display.clone();
-    let before = d.clone();
-    ui.label(caption(tr("Environment settings")));
-    let mut hdrs: Vec<&String> = app.session.images.iter().filter(|(_, i)| !i.srgb).map(|(k, _)| k).collect();
-    hdrs.sort();
-    let mut import_hdr = false;
-    let shown = d.environment_resource().unwrap_or(&d.environment).to_string();
-    combo(ui, tr("Environment map"), shown, |ui| {
-        for e in ENVIRONMENTS {
-            ui.selectable_value(&mut d.environment, e.to_string(), e);
-        }
-        ui.separator();
-        for name in hdrs {
-            ui.selectable_value(&mut d.environment, format!("{ENV_RESOURCE_PREFIX}{name}"), name.as_str());
-        }
-        import_hdr = ui
-            .selectable_label(false, format!("{} {}", ic::FILE_ARROW_UP, tr("Import HDR...")))
-            .on_hover_text(tr("Use an equirectangular .hdr or .exr image as the environment"))
-            .clicked();
-    });
-    slider(ui, tr("Environment opacity"), &mut d.env_opacity, 0.0..=1.0, 2);
-    slider(ui, tr("Environment exposure (EV)"), &mut d.env_exposure, -5.0..=5.0, 2);
-    slider(ui, tr("Environment blur"), &mut d.env_blur, 0.0..=1.0, 2);
-    slider(ui, tr("Environment rotation"), &mut d.env_rotation, 0.0..=360.0, 0);
-    ui.checkbox(&mut d.shadows, tr("Key light (shadow-casting light, direct only)"));
-    ui.add_space(6.0);
-    ui.label(caption(tr("Camera settings")));
-    slider(ui, tr("Field of view (deg)"), &mut d.fov, 5.0..=120.0, 0);
-    let mut ortho = app.session.camera.ortho;
-    if ui.checkbox(&mut ortho, tr("Orthographic")).changed() {
-        app.run("camera.set", json!({"ortho": ortho}));
-    }
-    let tone_mapping_name = |tone_mapping: ToneMapping| match tone_mapping {
-        ToneMapping::Linear => tr("Linear"),
-        ToneMapping::AcesFilmic => tr("ACES filmic"),
-    };
-    combo(ui, tr("Tone mapping"), tone_mapping_name(d.tone_mapping), |ui| {
-        for tone_mapping in [ToneMapping::Linear, ToneMapping::AcesFilmic] {
-            ui.selectable_value(&mut d.tone_mapping, tone_mapping, tone_mapping_name(tone_mapping));
-        }
-    });
-    cameras(app, ui);
-    ui.add_space(6.0);
-    ui.label(caption(tr("Depth of field")));
-    ui.checkbox(&mut d.dof.enabled, tr("Depth of field (viewport and Rendering mode)"));
-    ui.add_enabled_ui(d.dof.enabled, |ui| {
-        let far = (app.session.camera.distance * 4.0).max(d.dof.focus_distance);
-        slider(ui, tr("Focus distance"), &mut d.dof.focus_distance, 0.0..=far, 2)
-            .on_hover_text(tr("Depth of the sharp plane along the view (0: the orbit center)"));
-        slider(ui, tr("Aperture"), &mut d.dof.aperture, 0.0..=1.0, 3).on_hover_text(tr("Lens size: how quickly things blur away from the focus distance"));
-        let picking = crate::viewport::focus_picking(ui.ctx());
-        if ui.selectable_label(picking, format!("{}  {}", ic::CROSSHAIR_SIMPLE, tr("Pick focus in the viewport"))).clicked() {
-            crate::viewport::set_focus_picking(ui.ctx(), !picking);
-        }
-    });
-    ui.add_space(6.0);
-    ui.label(caption(tr("Viewer settings")));
-    ui.checkbox(&mut app.ui.wireframe_3d, tr("Show wireframe in the 3D view"));
-    ui.checkbox(&mut app.ui.uv_wireframe, tr("Show UV wireframe in the 2D view"));
-    ui.checkbox(&mut d.taa, tr("Temporal anti-aliasing (refines the 3D view while it is still)"));
-    if d != before {
-        if d.fov != before.fov {
-            app.session.camera.fov = d.fov;
-        }
-        app.session.doc.project.display = d;
-    }
-    if import_hdr {
-        crate::web_files::import_environment(app, &ctx);
-    }
-}
-
-/// The camera list: rename (edit the name), view or delete saved and imported cameras, save the
-/// current view.
-fn cameras(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let current = texturecraft_engine::camera_cmds::current(&app.session);
-    let names: Vec<String> = app.session.doc.project.cameras.iter().map(|c| c.name.clone()).collect();
-    for (i, name) in names.iter().enumerate() {
-        ui.horizontal(|ui| {
-            if icon_button(ui, ic::VIDEO_CAMERA, tr("View through this camera"), current == Some(i), 20.0).clicked() {
-                app.run("camera.select", json!({"index": i}));
-            }
-            // The name being typed lives in egui's memory until the field loses focus.
-            let id = ui.scope_id().with(("camera_name", i));
-            let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| name.clone());
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(ui.available_width() - 26.0));
-            if r.changed() {
-                ui.data_mut(|d| d.insert_temp(id, text.clone()));
-            }
-            if r.lost_focus() {
-                ui.data_mut(|d| d.remove::<String>(id));
-                if text.trim() != name && !text.trim().is_empty() {
-                    app.run("camera.rename", json!({"index": i, "to": text.trim()}));
-                }
-            }
-            if icon_button(ui, ic::TRASH, tr("Delete this camera"), false, 20.0).clicked() {
-                app.run("camera.remove", json!({"index": i}));
-            }
-        });
-    }
-    if ui.button(format!("{}  {}", ic::PLUS, tr("Save view as camera"))).clicked() {
-        app.run("camera.add", json!({}));
-    }
-}
-
-/// Wide enough for the longer shader model name
-const SHADER_MODEL_COMBO_WIDTH: f32 = 260.0;
-
-/// Width of the scatter color swatch
-const SCATTER_SWATCH_WIDTH: f32 = 44.0;
-
-/// Index of refraction slider range: air to well past diamond (2.42)
-const INDEX_OF_REFRACTION_RANGE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
-
-/// The Shader Settings panel body (a dock tab)
-pub(crate) fn shader(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    let mut display = app.session.doc.project.display.clone();
-    let before = display.clone();
-
-    let model_name = |spec_gloss: bool| if spec_gloss { tr("TextureCraft PBR - Specular Glossiness") } else { tr("TextureCraft PBR - Metallic Roughness") };
-    let channels = if display.spec_gloss {
-        tr("Base color is the diffuse color, Specular the F0 color and Glossiness 1 - roughness (add these channels in the texture set settings).")
-    } else {
-        tr("Base color, Metallic, Roughness and Specular level.")
-    };
-    let model_text = tr(
-        "GGX specular with height-correlated Smith visibility, Lambert diffuse, split-sum image-based lighting with spherical-harmonics irradiance and horizon fading.",
-    );
-    let optional = tr(
-        "Optional channels add a clear coat (Coat weight, Coat roughness, Coat normal), sheen (Sheen weight, color, roughness), anisotropy (Anisotropy level, angle), subsurface scattering (Scattering weight) and transmission (Transmission).",
-    );
-
-    egui::ComboBox::from_id_salt("shader_model")
-        .width(SHADER_MODEL_COMBO_WIDTH)
-        .selected_text(model_name(display.spec_gloss))
-        .show_ui(ui, |ui| {
-            for spec_gloss in [false, true] {
-                ui.selectable_value(&mut display.spec_gloss, spec_gloss, model_name(spec_gloss));
-            }
-        })
-        .response
-        .on_hover_text(format!("{model_text} {channels} {optional}"));
-    ui.add_space(6.0);
-
-    ui.checkbox(&mut display.parallax, tr("Parallax occlusion (height channel)"))
-        .on_hover_text(tr("Offsets the textures by the height channel, at the height to normal strength"));
-    ui.checkbox(&mut display.displacement, tr("Displacement (height channel)")).on_hover_text(tr(
-        "Moves the surface by the height channel on a finer copy of the mesh, at the height to normal strength (viewport only: painting follows the base surface)",
-    ));
-    slider(ui, tr("AO intensity"), &mut display.ao_intensity, 0.0..=1.0, 2);
-    ui.add_space(6.0);
-
-    section(ui, "shader_subsurface", tr("Subsurface scattering"), true, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr("Scatter color")).color(tokens.text));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                color_swatch(ui, "shader_scatter_color", &mut display.scatter_color, SCATTER_SWATCH_WIDTH)
-            })
-        })
-        .response
-        .on_hover_text(tr("Color of the light that travels under the surface (each channel goes as far as its value)"));
-        slider(ui, tr("Scatter radius"), &mut display.scatter_radius, 0.0..=1.0, 3)
-            .on_hover_text(tr("How far light travels under the surface, as a fraction of the mesh size (where the Scattering weight channel is painted)"));
-    });
-    section(ui, "shader_transmission", tr("Transmission"), true, |ui| {
-        slider(ui, tr("Index of refraction"), &mut display.ior, INDEX_OF_REFRACTION_RANGE, 2).on_hover_text(tr(
-            "How strongly transmissive surfaces bend light (where the Transmission channel is painted): water 1.33, glass 1.5, diamond 2.42",
-        ));
-    });
-
-    if display != before {
-        app.session.doc.project.display = display;
-    }
-}
-
-/// The History panel body (a dock tab)
-pub(crate) fn history(app: &mut TextureCraftApp, ui: &mut Ui) {
-    let tokens = Tokens::get(ui.ctx());
-    let (done, undone) = (app.session.history_labels(), app.session.redo_labels());
-    // A click on a step goes back (or forward) to it: steps to undo, or to redo when negative
-    let mut jump = 0i64;
-
-    // Bottom up: the Undo and Redo row keeps its place under a list that fills the rest of the panel
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            if ui.add_enabled(app.session.can_undo(), egui::Button::new(format!("{} {}", ic::ARROW_COUNTER_CLOCKWISE, tr("Undo")))).clicked() {
-                app.run("edit.undo", json!({}));
-            }
-            if ui.add_enabled(app.session.can_redo(), egui::Button::new(format!("{} {}", ic::ARROW_CLOCKWISE, tr("Redo")))).clicked() {
-                app.run("edit.redo", json!({}));
-            }
-        });
-
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let done_count = done.len() as i64;
-                let rows = std::iter::once(RichText::new(tr("Project opened")).color(tokens.text_dim))
-                    .chain(done.iter().map(RichText::new))
-                    .chain(undone.iter().map(|label| RichText::new(trf("{action} (undone)", &[("action", label)])).color(tokens.text_dim)));
-                for (row, text) in rows.enumerate() {
-                    // Each row is the state after that many steps
-                    let steps = done_count - row as i64;
-                    if ui.selectable_label(steps == 0, text).on_hover_text(tr("Return to this step")).clicked() {
-                        // Point history is consumed before the document rows shown here
-                        jump = if steps >= 0 {
-                            app.session.history_undo_steps(steps as usize) as i64
-                        } else {
-                            -(app.session.history_redo_steps((-steps) as usize) as i64)
-                        };
-                    }
-                }
-            });
-        });
-    });
-
-    if jump > 0 {
-        app.run("edit.undo", json!({ "steps": jump }));
-    } else if jump < 0 {
-        app.run("edit.redo", json!({ "steps": -jump }));
-    }
-}
-
-/// What the start window was asked for.
-enum Start {
-    Menu(&'static str),
-    #[cfg(not(target_arch = "wasm32"))]
-    Recent(String),
-    Close,
-}
-
-/// The start window: a new project, a project file or a recent one, or the sample that is open.
-fn start(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    if !app.ui.windows.start {
+    if !save_asked {
         return;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    let tokens = Tokens::get(ctx);
-    let mut open = true;
-    let mut action = None;
-    dialog("start", "TextureCraft", &mut open).min_width(380.0).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            if ui.add(primary_button(ui, tr("New project..."))).clicked() {
-                action = Some(Start::Menu("ui.newProject"));
-            }
-            if ui.button(tr("Open...")).clicked() {
-                action = Some(Start::Menu("file.open"));
-            }
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        if file_dialogs_available() {
-            ui.add_space(8.0);
-            ui.label(caption(tr("Recent projects")));
-            if app.ui.recent.is_empty() {
-                ui.label(RichText::new(tr("No recent projects yet")).color(tokens.text_dim));
-            }
-            for path in &app.ui.recent {
-                let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
-                if ui
-                    .add(egui::Button::selectable(false, format!("{}  {name}", ic::FILE)).min_size(vec2(ui.available_width(), 0.0)))
-                    .on_hover_text(path)
-                    .clicked()
-                {
-                    action = Some(Start::Recent(path.clone()));
-                }
-            }
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut app.ui.prefs.start_window, tr("Show at startup"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Continue with the sample project")).clicked() {
-                    action = Some(Start::Close);
-                }
-            });
-        });
-    });
-
-    if let Some(action) = action {
-        app.ui.windows.start = false;
-        match action {
-            Start::Menu(id) => crate::menus::invoke(app, ctx, id),
-            #[cfg(not(target_arch = "wasm32"))]
-            Start::Recent(path) => open_path(app, &path),
-            Start::Close => {}
-        }
-    }
-
-    if !open {
-        app.ui.windows.start = false;
-    }
-}
-
-fn new_project(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    if !app.ui.windows.new_project {
-        return;
-    }
-
-    let mut open = true;
-    let mut create = false;
-    dialog("new_project", tr("New project"), &mut open).show(ctx, |ui| {
-        ui.label(caption(tr("Basic settings")));
-        egui::Grid::new("np").num_columns(2).spacing(vec2(12.0, 8.0)).min_col_width(crate::new_project_advanced::form_label_width(ui)).show(ui, |ui| {
-            ui.label(tr("3D mesh"));
-            ui.horizontal(|ui| {
-                let label = app.ui.new_project.file.clone().unwrap_or_else(|| {
-                    BUILTINS
-                        .iter()
-                        .find(|(id, _)| *id == app.ui.new_project.mesh)
-                        .map(|(_, builtin_label)| trf("Built-in: {mesh}", &[("mesh", &tr(builtin_label))]))
-                        .unwrap_or_default()
-                });
-                egui::ComboBox::from_id_salt("np_mesh").width(COMBO_WIDTH).selected_text(label).show_ui(ui, |ui| {
-                    for (id, builtin_label) in BUILTINS {
-                        if ui
-                            .selectable_label(
-                                app.ui.new_project.mesh == id && app.ui.new_project.file.is_none(),
-                                trf("Built-in: {mesh}", &[("mesh", &tr(builtin_label))]),
-                            )
-                            .clicked()
-                        {
-                            app.ui.new_project.mesh = id.to_string();
-                            app.ui.new_project.file = None;
-                        }
-                    }
-                });
-                if file_dialogs_available() && ui.button(tr("Select...")).clicked() {
-                    ask_mesh_file(app);
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Project template"));
-            let new_project = &mut app.ui.new_project;
-            egui::ComboBox::from_id_salt("np_template").width(COMBO_WIDTH).selected_text(new_project.template.clone()).show_ui(ui, |ui| {
-                let user_templates = app.session.templates.list.iter();
-                for template in texturecraft_engine::template_cmds::builtin_templates().iter().chain(user_templates) {
-                    if ui.selectable_label(template.name == new_project.template, &template.name).clicked() {
-                        new_project.template = template.name.clone();
-                        new_project.resolution = template.resolution;
-                        new_project.normal_format = None;
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label("");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.ui.new_project.template_name).hint_text(tr("Template name")).desired_width(120.0));
-                let name = app.ui.new_project.template_name.trim().to_string();
-                if ui.add_enabled(!name.is_empty(), egui::Button::new(tr("Save current project as template"))).clicked()
-                    && app.run("project.template.save", json!({"name": name})).is_some()
-                {
-                    app.ui.new_project.template = name;
-                    app.ui.new_project.template_name.clear();
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Document resolution"));
-            egui::ComboBox::from_id_salt("np_res").selected_text(format!("{0} x {0}", app.ui.new_project.resolution)).show_ui(ui, |ui| {
-                for size in [512u32, 1024, 2048, 4096] {
-                    ui.selectable_value(&mut app.ui.new_project.resolution, size, format!("{size} x {size}"));
-                }
-            });
-            ui.end_row();
-            ui.label(tr("UV tiles (UDIM)"));
-            let tiles_label = |tiles: Option<bool>| match tiles {
-                None => tr("Automatic (from the mesh UVs)"),
-                Some(true) => tr("On"),
-                Some(false) => tr("Off"),
-            };
-            egui::ComboBox::from_id_salt("np_tiles").selected_text(tiles_label(app.ui.new_project.uv_tiles)).show_ui(ui, |ui| {
-                for tiles in [None, Some(true), Some(false)] {
-                    ui.selectable_value(&mut app.ui.new_project.uv_tiles, tiles, tiles_label(tiles));
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Name"));
-            ui.text_edit_singleline(&mut app.ui.new_project.name);
-            ui.end_row();
-        });
-        ui.add_space(8.0);
-        crate::new_project_advanced::advanced_settings(app, ui);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary_button(ui, tr("Create"))).clicked() {
-                    create = true;
-                }
-                if ui.button(tr("Cancel")).clicked() {
-                    app.ui.windows.new_project = false;
-                }
-            });
-        });
-    });
-    if create {
-        let new_project = app.ui.new_project.clone();
-        let (command, mesh) = match &new_project.file {
-            Some(path) => ("file.new", path.clone()),
-            None => ("project.new", new_project.mesh.clone()),
-        };
-        let params = json!({"mesh": mesh, "resolution": new_project.resolution, "name": new_project.name, "uvTiles": new_project.uv_tiles, "template": new_project.template});
-        if app.run(command, params).is_some() {
-            app.ui.windows.new_project = false;
-            app.ui.mode = Mode::Painting;
-            crate::new_project_advanced::apply_after_create(app, &new_project);
-        }
-    }
-    if !open {
-        app.ui.windows.new_project = false;
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn settings_resources(ctx: &egui::Context) -> (u32, u64) {
-    let id = egui::Id::unique("settings_resources");
-    let now = ctx.input(|input| input.time);
-    ctx.request_repaint_after(std::time::Duration::from_secs(1));
-
-    // Query the operating system once a second while Settings is open, rather than every frame
-    if let Some((sampled_at, cores, available_ram_bytes)) = ctx.data(|data| data.get_temp::<(f64, u32, u64)>(id))
-        && (0.0..1.0).contains(&(now - sampled_at))
     {
-        return (cores, available_ram_bytes);
+        app.saving_for_prompt = true;
+        file_action(app, ctx, "file.save");
     }
 
-    let (cores, available_ram_bytes) = texturecraft_engine::formats::available_save_resources();
-    let cores = u32::try_from(cores).unwrap_or(u32::MAX);
-    ctx.data_mut(|data| data.insert_temp(id, (now, cores, available_ram_bytes)));
-    (cores, available_ram_bytes)
+    // The download is the save: it clears `modified` at once
+    #[cfg(target_arch = "wasm32")]
+    {
+        file_action(app, ctx, "file.save");
+        let saved = !app.session.modified;
+        if let Some(dialog) = app.framework_dialogs.get_mut::<HostedUnsavedChangesDialog>() {
+            if saved {
+                dialog.answer_ok(Ok(()));
+            } else {
+                dialog.withdraw_ok();
+            }
+        }
+    }
 }
 
-fn settings(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    let tk = Tokens::get(ctx);
-    let mut open = app.ui.windows.settings;
-    // A language whose script no font draws is listed by its English name and disabled.
-    let drawable = LANGUAGES.each_ref().map(|l| crate::fonts::Script::of_language(l.code).is_none_or(|s| app.fonts.covers(s)));
+/// Cancel, Escape or the close action: the held action is dropped, and a quit waiting on a save with it.
+fn cancel_prompt(app: &mut TextureCraftApp, pending: &crate::state::Unsaved) {
+    app.ui.windows.unsaved = None;
     #[cfg(not(target_arch = "wasm32"))]
-    let mut pick_data_folder = false;
-    window("settings", tr("Settings"), &mut open).default_width(360.0).show(ctx, |ui| {
-        let p = &mut app.ui.prefs;
-        // Every section is a two-column form: labels on the left, controls aligned beside them.
-        let form = |id: &str| egui::Grid::new(id).num_columns(2).spacing(vec2(12.0, 8.0)).min_col_width(120.0);
-        ui.label(caption(tr("Interface")));
-        form("settings_interface").show(ui, |ui| {
-            ui.label(tr("Language"));
-            let current = crate::i18n::current();
-            egui::ComboBox::from_id_salt("language").width(180.0).height(320.0).selected_text(current.name).show_ui(ui, |ui| {
-                for (l, ok) in LANGUAGES.iter().zip(drawable).filter(|(l, _)| crate::i18n::available(l.code)) {
-                    let item = egui::Button::selectable(l.code == current.code, if ok { l.name } else { l.english });
-                    if ui.add_enabled(ok, item).on_disabled_hover_text(tr("No font on this system can show this language")).clicked() {
-                        p.language = l.code.to_owned();
-                    }
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Interface scale"));
-            ui.add(egui::Slider::new(&mut p.ui_scale, 0.75..=2.0).fixed_decimals(2));
-            ui.end_row();
-            ui.label(tr("Brightness"));
-            egui::ComboBox::from_id_salt("brightness").width(140.0).selected_text(tr(p.brightness.label())).show_ui(ui, |ui| {
-                for b in Brightness::ALL {
-                    ui.selectable_value(&mut p.brightness, b, tr(b.label()));
-                }
-            });
-            ui.end_row();
-            ui.label(tr("Accent color"));
-            ui.horizontal(|ui| {
-                for a in Accent::ALL {
-                    let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::click());
-                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, p.accent == a, tr(a.label())));
-                    let ring = if p.accent == a {
-                        tk.text_strong
-                    } else if resp.hovered() {
-                        tk.text_dim
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.painter().circle(rect.center(), 6.5, a.colors(tk.dark).0, egui::Stroke::NONE);
-                    ui.painter().circle_stroke(rect.center(), 9.0, egui::Stroke::new(1.5, ring));
-                    if resp.on_hover_text(tr(a.label())).clicked() {
-                        p.accent = a;
-                    }
-                }
-            });
-            ui.end_row();
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ui.label(tr("Title bar"));
-                ui.checkbox(&mut p.system_title_bar, tr("System title bar (applies on restart)"))
-                    .on_hover_text(tr("Use the operating system's window frame and buttons instead of TextureCraft's own title bar"));
-                ui.end_row();
-            }
-            ui.label(tr("Start window"));
-            ui.checkbox(&mut p.start_window, tr("Show at startup"));
-            ui.end_row();
-        });
-        ui.add_space(8.0);
-        ui.label(caption(tr("Viewport")));
-        form("settings_viewport").show(ui, |ui| {
-            ui.label(tr("Texture resolution"));
-            ui.horizontal(|ui| {
-                for (v, l) in [(0u8, tr("Full")), (1, tr("Half")), (2, tr("Quarter"))] {
-                    ui.selectable_value(&mut p.viewport_texture, v, l);
-                }
-            })
-            .response
-            .on_hover_text(tr(
-                "Size of the textures the viewport shows: lower uses less GPU memory with large texture sets. Painting and export keep full resolution.",
-            ));
-            ui.end_row();
-        });
-        ui.add_space(8.0);
-        ui.label(caption(tr("Project")));
-        #[cfg(not(target_arch = "wasm32"))]
-        let (available_cores, available_ram_bytes) = settings_resources(ctx);
-        form("settings_project").show(ui, |ui| {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ui.label(tr("Autosave every"));
-                ui.add(egui::DragValue::new(&mut p.autosave_minutes).range(0..=120).suffix(format!(" {}", tr("min"))));
-                ui.end_row();
-                let label = ui.label(tr("Cores kept for the UI"));
-                ui.add(egui::DragValue::new(&mut p.reserved_cores).range(0..=available_cores)).labelled_by(label.id);
-                ui.end_row();
-            }
-
-            let label = ui.label(tr("Max project size on open"));
-            ui.add(egui::DragValue::new(&mut p.project_open_limit_gib).range(1..=u32::MAX).suffix(" GiB"))
-                .labelled_by(label.id)
-                .on_hover_text(tr("Maximum decompressed project data. Increase this limit to open larger projects."));
-            ui.end_row();
-
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let label = ui.label(tr("Max RAM while saving"));
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut p.save_ram_percent).range(1..=100).suffix(" %")).labelled_by(label.id);
-                    let budget_bytes = texturecraft_engine::formats::save_ram_budget(available_ram_bytes, p.save_ram_percent);
-                    ui.label(format!("≈ {:.2} GiB", budget_bytes as f64 / (1_u64 << 30) as f64));
-                });
-                ui.end_row();
-            }
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.label(RichText::new(tr("Saving uses the other cores and at most this share of the free RAM. At least one core always works.")).small().color(tk.text_dim));
-            ui.label(
-                RichText::new(trf("0 turns autosave off. Copies go to {folder}", &[("folder", &crate::user_dir("autosave").display())]))
-                    .small()
-                    .color(tk.text_dim),
-            );
-            ui.add_space(8.0);
-            ui.label(caption(tr("Folders")));
-            form("settings_folders").show(ui, |ui| {
-                ui.label(tr("Data folder"));
-                ui.horizontal(|ui| {
-                    let default = crate::data_folder("").display().to_string();
-                    ui.add(egui::TextEdit::singleline(&mut p.data_folder).hint_text(default).desired_width(260.0));
-                    if ui.button("...").clicked() {
-                        pick_data_folder = true;
-                    }
-                });
-                ui.end_row();
-                for (label, dir) in [(tr("Smart materials"), crate::library_dir()), (tr("UI layouts"), crate::user_dir("layouts"))] {
-                    ui.label(label);
-                    ui.label(RichText::new(dir.display().to_string()).small().color(tk.text_dim));
-                    ui.end_row();
-                }
-            });
-            ui.label(
-                RichText::new(tr(
-                    "Autosaves, smart materials, presets, templates and UI layouts go to the data folder. A new folder applies on restart; files already saved stay where they are.",
-                ))
-                .small()
-                .color(tk.text_dim),
-            );
-            ui.add_space(8.0);
+    {
+        app.saving_for_prompt = false;
+        if *pending == crate::state::Unsaved::Quit {
+            app.cancel_close_after_save();
         }
-        ui.label(caption(tr("Keyboard")));
-        if ui.button(tr("Edit keyboard shortcuts...")).on_hover_text(tr("Rebind any menu item, tool or command")).clicked() {
-            app.ui.windows.shortcuts = true;
-        }
-    });
-    app.ui.windows.settings = open;
-    #[cfg(not(target_arch = "wasm32"))]
-    if pick_data_folder {
-        app.ask_file(FileDialog::folder().directory(crate::data_folder(&app.ui.prefs.data_folder)), Bound::App, |app, paths| {
-            if let Some(d) = paths.first() {
-                app.ui.prefs.data_folder = d.display().to_string();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = pending;
+}
+
+/// Runs the action the question held, once its changes are saved or let go.
+fn finish_prompt(app: &mut TextureCraftApp, ctx: &egui::Context, pending: crate::state::Unsaved, discard_after_create: bool) {
+    app.ui.windows.unsaved = None;
+    go_ahead(app, ctx, pending, discard_after_create);
+}
+
+/// Quit, open, create or close; `discard_after_create` re-marks the project modified if creating fails
+pub(crate) fn go_ahead(app: &mut TextureCraftApp, ctx: &egui::Context, pending: crate::state::Unsaved, discard_after_create: bool) {
+    use crate::state::Unsaved;
+
+    match pending {
+        Unsaved::Quit => app.close_after_quit_prompt(ctx),
+        Unsaved::Command(id) => crate::menus::invoke(app, ctx, &id),
+        Unsaved::CreateProject(opening_id) => {
+            if !crate::new_project_advanced::finish_create(app, ctx, opening_id) && discard_after_create {
+                app.session.modified = true;
             }
-        });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Unsaved::Open(path) => open_project(app, &path, Default::default()),
+        #[cfg(not(target_arch = "wasm32"))]
+        Unsaved::OpenDropped { path, remaining } => open_project(app, &path, std::sync::Arc::unwrap_or_clone(remaining)),
+        #[cfg(not(target_arch = "wasm32"))]
+        Unsaved::Recover { copy, version } => finish_recovery_open(app, &copy, version),
+        Unsaved::Load(name, bytes) => crate::web_files::load(app, &name, std::sync::Arc::unwrap_or_clone(bytes)),
     }
 }
 
 /// Browser File › Export Mesh: pick the download format
 #[cfg(target_arch = "wasm32")]
-fn export_mesh(app: &mut TextureCraftApp, ctx: &egui::Context) {
+fn export_mesh(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec};
+    use craft::ui::dialog::Dialog;
+    use craft::ui::display::Text;
+    use craft::ui::style::TypeRole;
+
+    if !app.ui.windows.export_mesh {
+        return;
+    }
+
     let formats = [
         ("glb", "glTF binary (.glb)", tr("Textures embedded; for game engines and most viewers")),
         ("usdz", "USDZ (.usdz)", tr("Textures packaged; for USD tools and AR Quick Look")),
         ("obj", "Wavefront OBJ (.obj)", tr("Geometry and UVs only")),
     ];
-    if !app.ui.windows.export_mesh {
-        return;
-    }
-
-    let mut open = true;
     let mut picked = None;
-    dialog("export_mesh", tr("Export mesh"), &mut open).show(ctx, |ui| {
-        ui.label(caption(tr("Download as")));
+    Dialog::new(tr("Export Mesh").to_owned()).opened(Bind::bound(&mut app.ui.windows.export_mesh)).show(ui, |ui, _| {
+        Text::new(tr("Download as").to_owned()).role(TypeRole::Caption).show(ui);
         for (extension, label, hint) in formats {
-            if ui.add_sized(vec2(220.0, ui.spacing().interact_size.y), egui::Button::new(label)).on_hover_text(hint).clicked() {
+            if Button::new(label.to_owned()).sizing(Sizing::FillWidth).tooltip(TooltipSpec::new(hint.to_owned())).show(ui).clicked() {
                 picked = Some(extension);
             }
         }
@@ -783,38 +338,8 @@ fn export_mesh(app: &mut TextureCraftApp, ctx: &egui::Context) {
 
     if let Some(extension) = picked {
         crate::web_files::export_mesh(app, extension);
-        open = false;
+        app.ui.windows.export_mesh = false;
     }
-    app.ui.windows.export_mesh = open;
-}
-
-fn about(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    let tk = Tokens::get(ctx);
-    let mut open = app.ui.windows.about;
-    dialog("about", tr("About TextureCraft"), &mut open).show(ctx, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new("TextureCraft").size(22.0).strong().color(tk.text_strong));
-            ui.label(trf("Version {version}", &[("version", &texturecraft_engine::VERSION)]));
-            ui.add_space(6.0);
-            ui.label(tr("3D texture painting: layers, masks, smart materials, mesh map baking and export."));
-            ui.label(tr("Free and open source (MIT OR Apache-2.0), written in Rust."));
-            ui.add_space(6.0);
-            ui.hyperlink_to(tr("Join the ArtCraft community on Discord"), "https://discord.gg/artcraft");
-            ui.hyperlink_to("getartcraft.com/apps/texturecraft", "https://getartcraft.com/apps/texturecraft");
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("Made by the ArtCraft team and community.")).color(tk.text_dim));
-        });
-    });
-    app.ui.windows.about = open;
-}
-
-/// The Log panel body (a dock tab)
-pub(crate) fn log(app: &mut TextureCraftApp, ui: &mut Ui) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        for line in &app.session.log {
-            ui.label(RichText::new(line).monospace());
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -824,48 +349,46 @@ pub fn file_dialogs_available() -> bool {
     cfg!(not(target_arch = "wasm32"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn ask_mesh_file(app: &mut TextureCraftApp) {
-    let dialog = FileDialog::open().filter(tr("3D meshes"), &texturecraft_engine::formats::mesh_import::MESH_EXTENSIONS);
-    app.ask_file(dialog, Bound::App, |app, paths| {
-        if let Some(p) = paths.first() {
-            app.ui.new_project.file = Some(p.display().to_string());
-        }
-    });
-}
-
-#[cfg(target_arch = "wasm32")]
-fn ask_mesh_file(_app: &mut TextureCraftApp) {}
-
 /// Remember a project path in File ▸ Recent projects.
 pub fn remember(app: &mut TextureCraftApp, path: &str) {
     app.ui.recent.retain(|p| p != path);
     app.ui.recent.insert(0, path.to_string());
-    app.ui.recent.truncate(10);
+    app.ui.trim_recent();
 }
 
-/// Window › Save / Load UI layout: panels, windows and view settings as a JSON file.
+// PLAN: the `ask_file(PickRequest, ..)` calls below code against chrome-w16's ch.A14 `ask_file`; the tree still holds the `FileDialog` form until chrome-w16 lands
+/// Start a save picker in its library folder when available.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn layout_file(app: &mut TextureCraftApp, save: bool) {
+fn in_save_folder(app: &mut TextureCraftApp, request: PickRequest, dir: std::path::PathBuf) -> PickRequest {
+    // Native pickers need an existing initial folder, but a different destination can still be writable
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => request.directory(dir),
+        Err(error) => {
+            app.session.log.warn(texturecraft_engine::log::LIBRARY_SOURCE, format!("Cannot open save folder {}: {error}", dir.display()));
+            request
+        }
+    }
+}
+
+/// Window › Save UI Layout › Painting / Rendering / Baking mode: the panels, windows and view
+/// settings as that mode shows them, as a JSON file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_layout(app: &mut TextureCraftApp, mode: crate::state::Mode) {
     let dir = crate::user_dir("layouts");
-    let dialog = if save { FileDialog::save().file_name("layout.json") } else { FileDialog::open() };
-    app.ask_file(dialog.filter(tr("UI layout"), &["json"]).directory(dir.clone()), Bound::App, move |app, paths| {
+    let name = match mode {
+        Mode::Painting => "painting-mode.json",
+        Mode::Rendering => "rendering-mode.json",
+        Mode::Baking => "baking-mode.json",
+    };
+    let request = in_save_folder(app, PickRequest::save("layout").file_name(name).filter(tr("UI layout"), &["json"]), dir);
+    app.ask_file(request, Bound::App, move |app, paths| {
         let Some(path) = paths.first() else { return };
-        let result = if save {
-            let layout = crate::UiState { recent: Vec::new(), ..app.ui.clone() };
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| e.to_string())
-                .and_then(|_| serde_json::to_vec_pretty(&layout).map_err(|e| e.to_string()))
-                .and_then(|bytes| std::fs::write(path, bytes).map_err(|e| e.to_string()))
-                .map(|_| trf("Saved UI layout {path}", &[("path", &path.display())]))
-        } else {
-            std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| serde_json::from_slice::<crate::UiState>(&bytes).map_err(|e| e.to_string())).map(
-                |layout| {
-                    app.ui.adopt_layout(layout);
-                    trf("Loaded UI layout {path}", &[("path", &path.display())])
-                },
-            )
-        };
+
+        let layout = crate::mode_layout::ModeLayout::of(&app.ui, mode);
+        let result = serde_json::to_vec_pretty(&layout)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| texturecraft_engine::formats::write_atomic(path, &bytes).map_err(|error| error.to_string()))
+            .map(|_| trf("Saved UI layout {path}", &[("path", &path.display())]));
         match result {
             Ok(msg) => app.toast(msg, false),
             Err(e) => app.toast(trf("UI layout: {error}", &[("error", &e)]), true),
@@ -873,33 +396,124 @@ pub fn layout_file(app: &mut TextureCraftApp, save: bool) {
     });
 }
 
+/// Window › Load UI Layout: read a layout file saved by Save UI Layout.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_layout(app: &mut TextureCraftApp) {
+    let dir = crate::user_dir("layouts");
+    let request = PickRequest::open("layout").title(tr("Select a UI layout file.")).filter(tr("UI layout"), &["json"]).directory(dir);
+    app.ask_file(request, Bound::App, move |app, paths| {
+        let Some(path) = paths.first() else { return };
+        let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| crate::mode_layout::ModeLayout::read(&bytes)).map(|layout| {
+            layout.apply(&mut app.ui);
+            trf("Loaded UI layout {path}", &[("path", &path.display())])
+        });
+        match result {
+            Ok(msg) => app.toast(msg, false),
+            Err(e) => app.toast(trf("UI layout: {error}", &[("error", &e)]), true),
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The template name a chosen file name stands for: only a trailing ".json" is dropped, so
+/// "Metal v1.2" stays whole
+pub(crate) fn template_name_of(file_name: &str) -> &str {
+    match file_name.len().checked_sub(5) {
+        Some(at) if file_name.is_char_boundary(at) && file_name[at..].eq_ignore_ascii_case(".json") => &file_name[..at],
+        _ => file_name,
+    }
+}
+
+/// File > More save options > Save as template...: the project's settings as a template in the
+/// user templates folder. It saves without a confirmation and shows up in New project at once.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_as_template(app: &mut TextureCraftApp) {
+    let dir = app.session.templates.dir.clone().unwrap_or_else(|| crate::user_dir("templates"));
+    let request = in_save_folder(app, PickRequest::save("template").title(tr("Save template")).filter(tr("Project template"), &["json"]), dir);
+    app.ask_file(request, Bound::Project, |app, paths| {
+        let Some(path) = paths.first() else { return };
+
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            app.toast(tr("The template file name must be valid text"), true);
+            return;
+        };
+
+        let name = template_name_of(file_name);
+        let path = if name == file_name { path.with_file_name(format!("{file_name}.json")) } else { path.clone() };
+        if let Some(path) = path.to_str() {
+            app.run("project.template.save", json!({"name": name, "path": path}));
+        } else {
+            app.toast(tr("The template path must be valid text"), true);
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_as_template(app: &mut TextureCraftApp) {
+    app.toast(tr("Saving templates to files is available in the desktop app"), false);
+}
+
 /// The browser has no file paths; layouts persist with the rest of the UI state.
 #[cfg(target_arch = "wasm32")]
-pub fn layout_file(app: &mut TextureCraftApp, _save: bool) {
+pub fn save_layout(app: &mut TextureCraftApp, _mode: crate::state::Mode) {
     app.toast(tr("Saving UI layouts to files is available in the desktop app"), false);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_layout(app: &mut TextureCraftApp) {
+    app.toast(tr("Saving UI layouts to files is available in the desktop app"), false);
+}
+
+/// The extension of MaterialX documents (`file.importMaterialX`)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MATERIALX_EXT: &str = "mtlx";
+
+/// Add the MaterialX material at `path` as a layer, logging what it could not read. Returns whether it was added.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn import_materialx(app: &mut TextureCraftApp, path: &str) -> bool {
+    let Some(result) = app.run("file.importMaterialX", json!({"path": path})) else { return false };
+
+    let name = result["material"].as_str().unwrap_or_default();
+    for warning in result["warnings"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str) {
+        app.session.log.warn(texturecraft_engine::log::LIBRARY_SOURCE, format!("MaterialX {name}: {warning}"));
+    }
+    app.toast(trf("Imported {name}", &[("name", &name)]), false);
+    app.ui.dock.focus(crate::docking::Panel::Layers);
+    true
 }
 
 /// File menu actions that need dialogs. Returns true when handled.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn file_action(app: &mut TextureCraftApp, _ctx: &egui::Context, id: &str) -> bool {
+pub fn file_action(app: &mut TextureCraftApp, ctx: &egui::Context, id: &str) -> bool {
     match id {
         "file.open" => {
-            app.ask_file(FileDialog::open().filter(tr("TextureCraft project or mesh"), crate::web_files::OPEN_EXTS), Bound::App, |app, paths| {
-                if let Some(p) = paths.first() {
-                    open_path(app, &p.display().to_string());
-                }
-            });
+            let request = PickRequest::open("project").filter(tr("TextureCraft project or mesh"), crate::web_files::OPEN_EXTS);
+            app.ask_file(request, Bound::App, open_picked);
             true
         }
-        "file.save" if app.session.path.is_some() => {
-            if let Some(r) = app.run("file.save", json!({})) {
-                let p = r.get("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
-                app.toast(trf("Saved {path}", &[("path", &p)]), false);
-            }
+        "project.sample" => {
+            let request =
+                PickRequest::open("project").title(tr("Open Sample Project")).filter(tr("TextureCraft project"), &[texturecraft_engine::core::PROJECT_EXT]);
+            let request = match crate::sample_project::install(&app.samples_folder) {
+                Ok(()) => request.directory(app.samples_folder.clone()),
+                Err(error) => {
+                    app.toast(trf("Could not prepare the sample project: {error}", &[("error", &error)]), true);
+                    request
+                }
+            };
+            app.ask_file(request, Bound::App, open_picked);
             true
         }
         "file.save" | "file.saveAs" => {
-            ask_save_project(app, "file.saveAs");
+            if id == "file.save"
+                && let Some(path) = app.session.path.clone()
+            {
+                if !app.start_save(&path, true, app.saving_for_prompt, false) {
+                    app.saving_for_prompt = false;
+                }
+            } else {
+                ask_save_project(app, "file.saveAs");
+            }
             true
         }
         "file.saveCopy" => {
@@ -907,72 +521,62 @@ pub fn file_action(app: &mut TextureCraftApp, _ctx: &egui::Context, id: &str) ->
             true
         }
         "material.load" => {
-            app.ask_file(FileDialog::open_many().filter(tr("Materials"), crate::web_files::MATERIAL_EXTS), Bound::Project, |app, paths| {
-                for p in paths {
-                    app.run("material.load", json!({"path": p.display().to_string()}));
+            let request = PickRequest::open_many("material").filter(tr("Materials"), crate::web_files::MATERIAL_EXTS);
+            app.ask_file(request, Bound::Project, |app, paths| {
+                for path in paths {
+                    app.run("material.load", json!({"path": path.display().to_string()}));
                 }
             });
             true
         }
         "file.importResources" | "resource.import" => {
-            app.ask_file(FileDialog::open_many().filter(tr("Images"), crate::web_files::IMAGE_EXTS), Bound::Project, |app, paths| {
-                if paths.is_empty() {
-                    return;
-                }
-                for p in paths {
-                    if let Some(r) = app.run("resource.import", json!({"path": p.display().to_string()})) {
-                        let name = r.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
-                        app.toast(trf("Imported {name}", &[("name", &name)]), false);
-                    }
-                }
-                app.ui.dock.focus(crate::docking::Panel::Assets);
-            });
+            // PLAN: assumed assets-w9's `import_resources::open(app: &mut TextureCraftApp, ctx: &egui::Context)`; the tree still holds the one-argument form until assets-w9 lands
+            crate::import_resources::open(app, ctx);
             true
         }
         "file.importMaterialX" => {
-            app.ask_file(FileDialog::open().filter(tr("MaterialX materials"), &["mtlx"]), Bound::Project, |app, paths| {
-                if let Some(p) = paths.first()
-                    && let Some(r) = app.run("file.importMaterialX", json!({"path": p.display().to_string()}))
-                {
-                    let name = r.get("material").and_then(|n| n.as_str()).unwrap_or_default().to_string();
-                    for w in r.get("warnings").and_then(|w| w.as_array()).into_iter().flatten().filter_map(|w| w.as_str()) {
-                        app.session.log.push(format!("MaterialX {name}: {w}"));
-                    }
-                    app.toast(trf("Imported {name}", &[("name", &name)]), false);
-                    app.ui.dock.focus(crate::docking::Panel::Layers);
+            app.ask_file(PickRequest::open("material").filter(tr("MaterialX materials"), &[MATERIALX_EXT]), Bound::Project, |app, paths| {
+                if let Some(path) = paths.first() {
+                    import_materialx(app, &path.display().to_string());
                 }
             });
+            true
+        }
+        "file.importPbrFolder" => {
+            crate::pbr_import::pick(app);
             true
         }
         "file.exportMesh" => {
             let name = format!("{}.obj", texturecraft_engine::formats::export::sanitize_file_stem(&app.session.doc.project.name));
-            let dialog = FileDialog::save()
+            let request = PickRequest::save("export-mesh")
                 .filter(tr("Wavefront OBJ with MTL, textures alongside"), &["obj"])
                 .filter(tr("glTF binary with textures"), &["glb"])
                 .filter(tr("USDZ with textures"), &["usdz"])
                 .filter(tr("USD text, textures alongside"), &["usda"])
                 .filter(tr("USD binary, textures alongside"), &["usdc"])
                 .file_name(name);
-            app.ask_file(dialog, Bound::Project, |app, paths| {
-                if let Some(p) = paths.first()
-                    && let Some(r) = app.run("file.exportMesh", json!({"path": p.display().to_string()}))
+            app.ask_file(request, Bound::Project, |app, paths| {
+                if let Some(path) = paths.first()
+                    && let Some(result) =
+                        app.run("file.exportMesh", json!({"path": path.display().to_string(), "recomputeNormals": app.ui.mesh_recompute_normals}))
                 {
-                    let p = r.get("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
-                    app.toast(trf("Exported mesh to {path}", &[("path", &p)]), false);
+                    let saved_path = result["path"].as_str().unwrap_or_default();
+                    app.toast(trf("Exported mesh to {path}", &[("path", &saved_path)]), false);
                 }
             });
             true
         }
         "file.reimportMesh" => {
-            // The file the mesh came from is read again from disk; ask only when it's gone.
+            // Ask for a replacement only when the mesh source is missing
             if let Some(path) = app.session.remembered_mesh_path().map(str::to_string) {
                 reimport_mesh(app, path);
                 return true;
             }
-            let dialog = FileDialog::open().filter(tr("3D meshes"), &texturecraft_engine::formats::mesh_import::MESH_EXTENSIONS);
-            app.ask_file(dialog, Bound::Project, |app, paths| {
-                if let Some(p) = paths.first() {
-                    reimport_mesh(app, p.display().to_string());
+
+            let request = PickRequest::open("mesh").filter(tr("3D meshes"), &texturecraft_engine::formats::mesh_import::MESH_EXTENSIONS);
+            app.ask_file(request, Bound::Project, |app, paths| {
+                if let Some(path) = paths.first() {
+                    reimport_mesh(app, path.display().to_string());
                 }
             });
             true
@@ -981,32 +585,36 @@ pub fn file_action(app: &mut TextureCraftApp, _ctx: &egui::Context, id: &str) ->
     }
 }
 
-/// Asks where to save the project and runs `cmd` with the answer. Each caller is its own dialog
+/// Opens the project or mesh a file dialog picked
+#[cfg(not(target_arch = "wasm32"))]
+fn open_picked(app: &mut TextureCraftApp, paths: Vec<std::path::PathBuf>) {
+    if let Some(path) = paths.first() {
+        open_path(app, &path.display().to_string());
+    }
+}
+
+/// Asks where to save the project and starts the save with the answer. Each caller is its own dialog
 /// request, so Save As and Save a Copy queue separately.
 #[cfg(not(target_arch = "wasm32"))]
 #[track_caller]
 fn ask_save_project(app: &mut TextureCraftApp, cmd: &'static str) {
     let name = crate::web_files::project_file_name(app);
-    let dialog = FileDialog::save().filter(tr("TextureCraft project"), &[texturecraft_engine::core::PROJECT_EXT]).file_name(name);
-    // Save a Copy leaves the project unsaved, so it never answers the unsaved-changes prompt.
+    let request = PickRequest::save("project").filter(tr("TextureCraft project"), &[texturecraft_engine::core::PROJECT_EXT]).file_name(name);
+
+    // Saving a copy cannot satisfy the unsaved-changes prompt
     let for_prompt = app.saving_for_prompt && cmd == "file.saveAs";
-    let asked = app.ask_file(dialog, Bound::Project, move |app, paths| {
-        let mut saved = false;
-        if let Some(p) = paths.first() {
-            let path = p.display().to_string();
-            saved = app.run(cmd, json!({"path": path})).is_some();
-            if saved {
-                remember(app, &path);
-                app.toast(trf("Saved {path}", &[("path", &path)]), false);
-            }
-        }
-        // The answer ends the wait. A canceled or failed save leaves the prompt open for an answer.
-        if for_prompt {
+    let project_id = app.session.project_id;
+    let asked = app.ask_file(request, Bound::Project, move |app, paths| {
+        let for_prompt = for_prompt && app.saving_for_prompt && app.session.project_id == project_id;
+        let started = paths.first().is_some_and(|p| app.start_save(&p.display().to_string(), cmd != "file.saveCopy", for_prompt, true));
+
+        // A canceled picker or failed start lets the prompt retry
+        if for_prompt && !started {
             app.saving_for_prompt = false;
-            app.prompt_saved = saved && !app.session.modified;
         }
     });
-    // A Save As already on its way answers for itself: the prompt's buttons stay usable.
+
+    // Keep the buttons usable if the picker was already queued
     if for_prompt && !asked {
         app.saving_for_prompt = false;
     }
@@ -1021,23 +629,82 @@ fn reimport_mesh(app: &mut TextureCraftApp, path: String) {
 /// Open a project or mesh by path (menus, Recent projects, drag and drop).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path(app: &mut TextureCraftApp, path: &str) {
-    #[cfg(not(target_arch = "wasm32"))]
+    if app.loading() {
+        app.toast(tr("A project is already loading"), true);
+        return;
+    }
+
     if ask_to_save(app, crate::state::Unsaved::Open(path.into())) {
         return;
     }
-    if app.run("file.open", json!({"path": path})).is_some() {
-        remember(app, path);
-        app.ui.mode = Mode::Painting;
+
+    open_project(app, path, Default::default());
+}
+
+/// Open a path from a drop, keeping the rest of that drop with its request.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_dropped_path(app: &mut TextureCraftApp, path: String, remaining: std::collections::VecDeque<std::path::PathBuf>) {
+    if remaining.is_empty() {
+        open_path(app, &path);
+        return;
+    }
+
+    let remaining = std::sync::Arc::new(remaining);
+    let pending = crate::state::Unsaved::OpenDropped { path: path.clone(), remaining: remaining.clone() };
+    if !ask_to_save(app, pending) {
+        open_project(app, &path, std::sync::Arc::unwrap_or_clone(remaining));
+    }
+}
+
+/// Open a checked recovery selection, or keep it for revalidation after the save prompt
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn recover_path(app: &mut TextureCraftApp, copy: texturecraft_engine::autosave_cmds::AutosaveCopy, version: u64) {
+    let copy = std::sync::Arc::new(copy);
+    if ask_to_save(app, crate::state::Unsaved::Recover { copy: std::sync::Arc::clone(&copy), version }) {
+        return;
+    }
+
+    finish_recovery_open(app, &copy, version);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_recovery_open(app: &mut TextureCraftApp, copy: &texturecraft_engine::autosave_cmds::AutosaveCopy, version: u64) {
+    let claim = match texturecraft_engine::copy_claim::CopyClaim::take(std::path::Path::new(&copy.path)) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => {
+            app.toast(tr("The autosave copy is in use. Try again."), true);
+            app.recovery_failed(&copy.path);
+            return;
+        }
+        Err(error) => {
+            app.toast(trf("Could not read the autosave copy: {error}", &[("error", &error)]), true);
+            app.recovery_failed(&copy.path);
+            return;
+        }
+    };
+
+    if crate::autosave_recovery::checked_version(app, copy, Some(version)).is_some() && !app.start_recovery_load(&copy.path, claim) {
+        app.recovery_failed(&copy.path);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_project(app: &mut TextureCraftApp, path: &str, remaining: std::collections::VecDeque<std::path::PathBuf>) {
+    let after = crate::background_load::AfterLoad::Open { path: path.into() };
+    if !app.start_load(json!({"path": path}), after, remaining) {
+        app.recovery_failed(path);
     }
 }
 
 /// In the browser, Open and Import use the file picker and Save downloads the project.
 #[cfg(target_arch = "wasm32")]
-pub fn file_action(app: &mut TextureCraftApp, ctx: &egui::Context, id: &str) -> bool {
+pub fn file_action(app: &mut TextureCraftApp, _ctx: &egui::Context, id: &str) -> bool {
+    // PLAN: assumed chrome-w16's `web_files::{open, open_sample_project, import_images, import_material}(app: &mut TextureCraftApp)` (ch.A14 `ask_contents`)
     match id {
-        "file.open" => crate::web_files::open(ctx),
-        "file.importResources" | "resource.import" => crate::web_files::import_images(ctx),
-        "material.load" => crate::web_files::import_material(ctx),
+        "file.open" => crate::web_files::open(app),
+        "project.sample" => crate::web_files::open_sample_project(app),
+        "file.importResources" | "resource.import" => crate::web_files::import_images(app),
+        "material.load" => crate::web_files::import_material(app),
         "file.save" | "file.saveAs" | "file.saveCopy" => crate::web_files::save_project(app),
         "file.exportMesh" => app.ui.windows.export_mesh = true,
         _ => return false,
@@ -1045,268 +712,45 @@ pub fn file_action(app: &mut TextureCraftApp, ctx: &egui::Context, id: &str) -> 
     true
 }
 
-/// Texture sets ticked in the export dialog.
-fn export_selection(app: &TextureCraftApp) -> Vec<usize> {
-    (0..app.session.set_count()).filter(|i| !app.ui.export.skip.contains(i)).collect()
-}
-
-/// Export the selected texture sets; false when a command failed (its error is already shown).
-#[cfg(not(target_arch = "wasm32"))]
-fn export_sets(app: &mut TextureCraftApp) -> bool {
-    let mut written = 0usize;
-    for ts in export_selection(app) {
-        let mut p = export_params(app);
-        p["dir"] = json!(app.ui.export.dir);
-        p["ts"] = json!(ts);
-        match app.run("file.exportTextures", p) {
-            Some(r) => written += r.get("files").and_then(|f| f.as_array()).map(Vec::len).unwrap_or(0),
-            None => return false,
-        }
-    }
-    app.toast(trf("Exported {n} textures to {folder}", &[("n", &written), ("folder", &app.ui.export.dir)]), false);
-    true
-}
-
-/// In the browser the textures download (one zip for several files).
-#[cfg(target_arch = "wasm32")]
-fn export_sets(app: &mut TextureCraftApp) -> bool {
-    let sets = export_selection(app);
-    crate::web_files::export_textures(app, &export_params(app), &sets);
-    true
-}
-
-pub(crate) fn export_params(app: &TextureCraftApp) -> serde_json::Value {
-    let e = &app.ui.export;
-    let mut p = json!({"preset": e.preset, "padding": e.padding, "dilation": e.dilation});
-    if !e.format.is_empty() {
-        p["format"] = json!(e.format);
-    }
-    if e.bit_depth > 0 {
-        p["bitDepth"] = json!(e.bit_depth);
-    }
-    if e.size > 0 {
-        p["size"] = json!(e.size);
-    }
-    if !e.normal_format.is_empty() {
-        p["normalFormat"] = json!(e.normal_format);
-    }
-    if !e.color_space.is_empty() {
-        p["colorSpace"] = json!(e.color_space);
-    }
-    p
-}
-
-fn export_settings_tab(app: &mut TextureCraftApp, ui: &mut Ui, presets: &[texturecraft_engine::formats::ExportPreset]) {
-    ui.label(caption(tr("General export parameters")));
-    egui::Grid::new("exp_grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
-        // The browser downloads the files instead.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.label(tr("Output directory"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.ui.export.dir).desired_width(360.0));
-                if ui.button("...").clicked() {
-                    app.ask_file(FileDialog::folder().directory(app.ui.export.dir.clone()), Bound::App, |app, paths| {
-                        if let Some(d) = paths.first() {
-                            app.ui.export.dir = d.display().to_string();
-                        }
-                    });
-                }
-            });
-            ui.end_row();
-        }
-        ui.label(tr("Output template"));
-        egui::ComboBox::from_id_salt("exp_preset").width(360.0).selected_text(app.ui.export.preset.clone()).show_ui(ui, |ui| {
-            for p in presets {
-                ui.selectable_value(&mut app.ui.export.preset, p.name.clone(), &p.name);
-            }
-            if !app.session.export_presets.list.is_empty() {
-                ui.separator();
-            }
-            for p in &app.session.export_presets.list {
-                ui.selectable_value(&mut app.ui.export.preset, p.name.clone(), &p.name);
-            }
-        });
-        ui.end_row();
-        ui.label(tr("File type"));
-        ui.horizontal(|ui| {
-            let label = if app.ui.export.format.is_empty() { tr("From template").to_string() } else { app.ui.export.format.clone() };
-            egui::ComboBox::from_id_salt("exp_fmt").selected_text(label).show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.ui.export.format, String::new(), tr("From template"));
-                for f in ["png", "jpeg", "tga", "tiff", "bmp", "webp", "exr", "hdr"] {
-                    ui.selectable_value(&mut app.ui.export.format, f.to_string(), f);
-                }
-            });
-            let bd = if app.ui.export.bit_depth == 0 { tr("Default").to_string() } else { trf("{n} bits", &[("n", &app.ui.export.bit_depth)]) };
-            egui::ComboBox::from_id_salt("exp_bits").selected_text(bd).show_ui(ui, |ui| {
-                for (v, l) in [
-                    (0u8, tr("Default").to_string()),
-                    (8, trf("{n} bits", &[("n", &8)])),
-                    (16, trf("{n} bits", &[("n", &16)])),
-                    (32, tr("32 bits (float)").to_string()),
-                ] {
-                    ui.selectable_value(&mut app.ui.export.bit_depth, v, l);
-                }
-            });
-        });
-        ui.end_row();
-        ui.label(tr("Size"));
-        let sz = if app.ui.export.size == 0 { tr("Based on each texture set's size").to_string() } else { format!("{0} x {0}", app.ui.export.size) };
-        egui::ComboBox::from_id_salt("exp_size").width(360.0).selected_text(sz).show_ui(ui, |ui| {
-            ui.selectable_value(&mut app.ui.export.size, 0, tr("Based on each texture set's size"));
-            for r in [256u32, 512, 1024, 2048, 4096, 8192] {
-                ui.selectable_value(&mut app.ui.export.size, r, format!("{r} x {r}"));
-            }
-        });
-        ui.end_row();
-        ui.label(tr("Padding"));
-        ui.horizontal(|ui| {
-            let label = match app.ui.export.padding.as_str() {
-                "none" => tr("No padding (passthrough)"),
-                "dilation" => tr("Dilation + transparent"),
-                "dilationDefault" => tr("Dilation + default background color"),
-                _ => tr("Dilation infinite"),
-            };
-            egui::ComboBox::from_id_salt("exp_pad").width(260.0).selected_text(label).show_ui(ui, |ui| {
-                for (v, l) in [
-                    ("infinite", tr("Dilation infinite")),
-                    ("dilation", tr("Dilation + transparent")),
-                    ("dilationDefault", tr("Dilation + default background color")),
-                    ("none", tr("No padding (passthrough)")),
-                ] {
-                    ui.selectable_value(&mut app.ui.export.padding, v.to_string(), l);
-                }
-            });
-            if app.ui.export.padding.starts_with("dilation") {
-                ui.add(egui::DragValue::new(&mut app.ui.export.dilation).range(0..=256).suffix(" px"));
-            }
-        });
-        ui.end_row();
-        ui.label(tr("Normal map format"));
-        let nf = match app.ui.export.normal_format.as_str() {
-            "openGl" => "OpenGL",
-            "directX" => "DirectX",
-            _ => tr("From template / project"),
-        };
-        egui::ComboBox::from_id_salt("exp_nf").selected_text(nf).show_ui(ui, |ui| {
-            for (v, l) in [("", tr("From template / project")), ("openGl", "OpenGL"), ("directX", "DirectX")] {
-                ui.selectable_value(&mut app.ui.export.normal_format, v.to_string(), l);
-            }
-        });
-        ui.end_row();
-        ui.label(tr("Color space"));
-        let shown = if app.ui.export.color_space.is_empty() { tr("Default") } else { app.ui.export.color_space.as_str() };
-        egui::ComboBox::from_id_salt("exp_cs").selected_text(shown).show_ui(ui, |ui| {
-            ui.selectable_value(&mut app.ui.export.color_space, String::new(), tr("Default"));
-            for name in ["sRGB", "Linear Rec.709", "ACEScg", "ACES2065-1"] {
-                ui.selectable_value(&mut app.ui.export.color_space, name.to_string(), name);
-            }
-        });
-        ui.end_row();
-    });
-}
-
-pub fn export(app: &mut TextureCraftApp, ctx: &egui::Context) {
-    let tk = Tokens::get(ctx);
-    if !app.ui.windows.export {
-        return;
-    }
-    let mut open = true;
-    let mut do_export = false;
-    let presets = texturecraft_engine::formats::builtin_presets();
-    dialog("export_textures", tr("Export textures"), &mut open).fixed_size(vec2(820.0, 430.0)).show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            for (i, t) in [tr("Settings"), tr("Output templates"), tr("List of exports")].iter().enumerate() {
-                if ui.selectable_label(app.ui.export.tab == i as u8, caption(t)).clicked() {
-                    app.ui.export.tab = i as u8;
-                }
-            }
-        });
-        ui.separator();
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 360.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-            ui.set_height(360.0);
-            if app.ui.export.tab == 1 {
-                crate::export_templates::tab(app, ui, &presets);
-                return;
-            }
-            ui.vertical(|ui| {
-                ui.set_width(180.0);
-                ui.label(RichText::new(tr("Texture sets")).strong());
-                for i in 0..app.session.set_count() {
-                    let name = app.session.doc.project.texture_sets.get(i).map(|t| t.name.clone()).unwrap_or_default();
-                    let mut on = !app.ui.export.skip.contains(&i);
-                    if ui.checkbox(&mut on, name).changed() {
-                        if on {
-                            app.ui.export.skip.retain(|x| *x != i);
-                        } else {
-                            app.ui.export.skip.push(i);
-                        }
-                    }
-                }
-            });
-            ui.separator();
-            ui.vertical(|ui| match app.ui.export.tab {
-                0 => export_settings_tab(app, ui, &presets),
-                _ => {
-                    let mut params = export_params(app);
-                    params["ts"] = json!("all");
-                    match texturecraft_engine::execute(&mut app.session, "export.plan", &params) {
-                        Ok(v) => {
-                            egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                                for f in v.as_array().into_iter().flatten() {
-                                    let ts = f.get("ts").and_then(|t| t.as_u64()).unwrap_or(0) as usize;
-                                    if !app.ui.export.skip.contains(&ts) {
-                                        ui.label(RichText::new(f.get("file").and_then(|x| x.as_str()).unwrap_or_default()).monospace());
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            ui.label(RichText::new(e.to_string()).color(tk.danger));
-                        }
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button(tr("Reset all")).clicked() {
-                app.ui.export = crate::state::ExportUi::default();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary_button(ui, tr("Export"))).clicked() {
-                    do_export = true;
-                }
-                if ui.button(tr("Cancel")).clicked() {
-                    app.ui.windows.export = false;
-                }
-            });
-        });
-    });
-    if do_export && export_sets(app) {
-        app.ui.windows.export = false;
-    }
-    if !open {
-        app.ui.windows.export = false;
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_template_name_keeps_dots_and_loses_only_json() {
+        assert_eq!(super::template_name_of("Metal v1.2.json"), "Metal v1.2");
+        assert_eq!(super::template_name_of("Metal v1.2"), "Metal v1.2");
+        assert_eq!(super::template_name_of("wood.2k.JSON"), "wood.2k");
+        assert_eq!(super::template_name_of("plain"), "plain");
+    }
+
+    use egui::vec2;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT as _, Queryable as _};
 
     use super::*;
     use crate::state::Unsaved;
 
+    /// The question's replies, by the framework's words
+    const REPLIES: [&str; 3] = ["Save", "Don't Save", "Cancel"];
+
     fn harness() -> Harness<'static, TextureCraftApp> {
         let session = texturecraft_engine::sample_session(256, 64).unwrap();
-        let mut h = Harness::builder().with_size(vec2(1600.0, 960.0)).build_eframe(|cc| TextureCraftApp::new(cc, session));
-        // These dialog tests query English labels, independently of the system locale.
+        let mut h = Harness::builder()
+            .with_size(vec2(1600.0, 960.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, session));
+
+        // Match English labels independently of the system locale
         h.state_mut().ui.prefs.language = "en".into();
         h.run_steps(2);
         h
+    }
+
+    /// The file picker waiting now is answered as cancelled
+    fn cancel_pending_pick(h: &mut Harness<'static, TextureCraftApp>) {
+        assert!(h.state().framework_host.files().pending_pick().is_some(), "a picker waits to be answered");
+        let ctx = h.ctx.clone();
+        let reply = crate::control::handle(h.state_mut(), &ctx, "ui.pick", &json!({"cancel": true}));
+        assert!(reply.get("error").is_none(), "{reply}");
     }
 
     #[test]
@@ -1314,12 +758,13 @@ mod tests {
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut h = harness();
         let app = h.state_mut();
-        app.file_dialogs.set_override(Some(Box::new(|_| crate::file_dialogs::Answer::Cancelled)));
         app.ui.windows.unsaved = Some(Unsaved::Quit);
-        // Saved elsewhere, by a script, while the dialog was open.
+
+        // A script saved the project while the dialog was open
         app.session.modified = false;
         app.saving_for_prompt = true;
         ask_save_project(app, "file.saveAs");
+        cancel_pending_pick(&mut h);
         h.run_steps(3);
         assert_eq!(h.state().ui.windows.unsaved, Some(Unsaved::Quit), "the prompt still waits for an answer");
     }
@@ -1332,37 +777,47 @@ mod tests {
         app.ui.windows.unsaved = Some(Unsaved::Quit);
         app.session.modified = true;
         h.run_steps(2);
-        for label in ["Save", "Don't save", "Cancel"] {
-            assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{label} answers while no dialog is open");
+        for label in REPLIES {
+            assert!(!h.get_by_role_and_label(egui::Role::Button, label).accesskit_node().is_disabled(), "{label} answers while no save runs");
         }
         h.state_mut().saving_for_prompt = true;
         h.run_steps(2);
-        for label in ["Save", "Don't save", "Cancel"] {
-            assert!(h.get_by_label(label).accesskit_node().is_disabled(), "{label} waits for the Save dialog");
+        for label in REPLIES {
+            assert!(h.get_by_role_and_label(egui::Role::Button, label).accesskit_node().is_disabled(), "{label} waits for the save");
+        }
+        h.state_mut().saving_for_prompt = false;
+        h.run_steps(2);
+        for label in REPLIES {
+            assert!(!h.get_by_role_and_label(egui::Role::Button, label).accesskit_node().is_disabled(), "{label} answers again");
         }
     }
 
     #[test]
     fn a_save_a_copy_answer_does_not_end_the_prompts_wait() {
+        // The harness draws the UI, and the i18n tests switch the process-wide language to ones its fonts cannot draw
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut h = harness();
         let app = h.state_mut();
-        app.file_dialogs.set_override(Some(Box::new(|_| crate::file_dialogs::Answer::Cancelled)));
         app.saving_for_prompt = true;
         ask_save_project(app, "file.saveCopy");
+        cancel_pending_pick(&mut h);
         h.run_steps(3);
         assert!(h.state().saving_for_prompt, "only the prompt's own Save As ends the wait");
     }
 
     #[test]
     fn a_save_as_already_on_its_way_ends_the_prompts_wait() {
+        // The harness draws the UI, and the i18n tests switch the process-wide language to ones its fonts cannot draw
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut h = harness();
         let app = h.state_mut();
-        // One call site, as File › Save As and the prompt's Save share one.
+
+        // One call site, as File › Save As and the prompt's Save share one
         for waiting in [false, true] {
             app.saving_for_prompt = waiting;
             ask_save_project(app, "file.saveAs");
         }
-        assert_eq!(app.file_dialogs.pending(), 1);
+        assert!(app.framework_host.files().pending_pick().is_some(), "the first picker still waits");
         assert!(!app.saving_for_prompt, "the prompt's buttons work again");
     }
 
@@ -1370,7 +825,7 @@ mod tests {
     /// question open with buttons that still answer.
     #[test]
     fn a_change_after_the_dialog_saved_leaves_the_prompt_usable() {
-        // The harness keeps the process-wide language at English while this asserts on labels.
+        // The harness keeps the process-wide language at English while this asserts on labels
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut h = harness();
         let app = h.state_mut();
@@ -1380,7 +835,7 @@ mod tests {
         h.run_steps(2);
         assert_eq!(h.state().ui.windows.unsaved, Some(Unsaved::Quit), "the project has unsaved changes again");
         assert!(!h.state().saving_for_prompt);
-        h.get_by_label("Cancel").click();
+        h.get_by_role_and_label(egui::Role::Button, "Cancel").click();
         h.run_steps(2);
         assert!(h.state().ui.windows.unsaved.is_none());
     }

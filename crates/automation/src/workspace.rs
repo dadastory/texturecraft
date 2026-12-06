@@ -11,39 +11,119 @@ use std::sync::Arc;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use serde_json::Value;
+use texturecraft_engine::formats::MeshReference;
 
 use crate::{AutomationError, bad};
-
-/// Largest file read through automation (the mesh importer's own limit).
-pub const MAX_READ_BYTES: u64 = texturecraft_engine::formats::mesh_import::MAX_MESH_FILE_BYTES;
 
 /// Separate read and write directory capabilities. A missing authority fails closed.
 #[derive(Clone, Default)]
 pub struct AuthorizedWorkspace {
     read: Option<Arc<Dir>>,
     write: Option<Arc<Dir>>,
+    /// The roots as given, for the `agent_folders` answer.
+    read_path: Option<PathBuf>,
+    write_path: Option<PathBuf>,
+    /// A folder nothing may be read or written in, resolved ([`resolved`]).
+    guard: Option<PathBuf>,
 }
 
 impl AuthorizedWorkspace {
     pub fn new(read_root: Option<&Path>, write_root: Option<&Path>) -> Result<Self, AutomationError> {
-        Ok(Self { read: open_root(read_root, "read")?, write: open_root(write_root, "write")? })
+        Ok(Self {
+            read: open_root(read_root, "read")?,
+            write: open_root(write_root, "write")?,
+            read_path: read_root.map(Path::to_path_buf),
+            write_path: write_root.map(Path::to_path_buf),
+            guard: None,
+        })
     }
 
-    /// Read one regular file below the read root.
+    /// The read root, as given.
+    pub fn read_folder(&self) -> Option<&Path> {
+        self.read_path.as_deref()
+    }
+
+    /// The write root, as given.
+    pub fn write_folder(&self) -> Option<&Path> {
+        self.write_path.as_deref()
+    }
+
+    /// The same roots with nothing read or written in `dir` or below it (an app's settings folder,
+    /// with its agent token, which a root chosen wide may hold). A root inside `dir` can't be used.
+    pub fn denying_access_in(mut self, dir: &Path) -> Self {
+        self.guard = Some(resolved(dir));
+        self
+    }
+
+    /// Refuses `rel` (already validated) below `root` when it lies in the guarded folder. The path
+    /// is resolved as the file system will open it, so another letter case on a case-insensitive
+    /// volume, or a link on the way, names the guarded folder too.
+    fn check_guard(&self, root: Option<&Path>, rel: &Path, path: &str) -> Result<(), AutomationError> {
+        match (&self.guard, root) {
+            (Some(denied), Some(root)) if is_within(&resolved(&root.join(rel)), denied) => {
+                Err(bad(format!("`{path}` is in the app's settings folder, which agents can't open or write to")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check_guard`] for a write: the folder that receives the entry counts too, since a
+    /// write replaces the entry itself, a link in the guarded folder included, wherever it points.
+    fn check_write_guard(&self, rel: &Path, path: &str) -> Result<(), AutomationError> {
+        self.check_guard(self.write_path.as_deref(), rel, path)?;
+        self.check_guard(self.write_path.as_deref(), rel.parent().unwrap_or(Path::new("")), path)
+    }
+
+    /// Read one regular file below the read root, whole: the file is what the caller opens (a mesh,
+    /// a project, an image), so no share of RAM bounds it; memory the system cannot give is an error.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let rel = relative_path(path)?;
         let root = self.read.as_ref().ok_or_else(|| denied("read"))?;
+        self.check_guard(self.read_path.as_deref(), &rel, path)?;
         let file = root.open(&rel).map_err(|e| file_error("read", path, e))?;
         let meta = file.metadata().map_err(|e| file_error("read", path, e))?;
         if !meta.is_file() {
             return Err(bad(format!("not a regular file: `{path}`")));
         }
-        if meta.len() > MAX_READ_BYTES {
-            return Err(bad(format!("`{path}` is {} bytes (limit {MAX_READ_BYTES})", meta.len())));
+
+        read_file(file, meta.len(), path)
+    }
+
+    /// File `rel` a mesh in folder `dir` (below the read root, `.` for the root itself) references:
+    /// the folder is opened first and the file resolved beneath it, so a link that leaves the
+    /// mesh's folder is Outside, even when it stays inside the read root.
+    pub fn read_reference(&self, dir: &str, rel: &str) -> MeshReference {
+        self.read_reference_within(dir, rel, u64::MAX).unwrap_or_else(|error| MeshReference::Failed(error.to_string()))
+    }
+
+    /// Refuse a reference that cannot fit before reserving storage for its contents.
+    pub(crate) fn read_reference_within(&self, dir: &str, rel: &str, limit: u64) -> texturecraft_formats::Result<MeshReference> {
+        let Some(root) = self.read.as_ref() else { return Ok(MeshReference::Missing) };
+        let folder = if dir == "." { root.try_clone().ok() } else { relative_path(dir).ok().and_then(|dir| root.open_dir(dir).ok()) };
+        let Some(folder) = folder else { return Ok(MeshReference::Missing) };
+        let Ok(rel) = relative_path(rel) else { return Ok(MeshReference::Outside) };
+
+        let reference = Path::new(dir).join(&rel);
+        if self.check_guard(self.read_path.as_deref(), &reference, &reference.to_string_lossy()).is_err() {
+            return Ok(MeshReference::Outside);
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_READ_BYTES).read_to_end(&mut bytes).map_err(|e| file_error("read", path, e))?;
-        Ok(bytes)
+
+        let file = match folder.open(&rel) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(MeshReference::Outside),
+            Err(_) => return Ok(MeshReference::Missing),
+        };
+
+        Ok(match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() > limit => {
+                return Err(texturecraft_formats::FormatError::TooLarge(format!("{} exceeds the remaining Max RAM for file work allowance", rel.display())));
+            }
+
+            Ok(meta) if meta.is_file() => {
+                read_file(file, meta.len(), &rel.display().to_string()).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
+            }
+            _ => MeshReference::Missing,
+        })
     }
 
     /// Create or replace one file below the write root: a temporary file beside the target,
@@ -51,6 +131,7 @@ impl AuthorizedWorkspace {
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        self.check_write_guard(&rel, path)?;
         let leaf = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = rel.with_file_name(format!(".{leaf}.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
@@ -66,6 +147,7 @@ impl AuthorizedWorkspace {
             let _ = root.remove_file(&tmp);
             return Err(file_error("write", path, e));
         }
+
         Ok(())
     }
 
@@ -73,7 +155,23 @@ impl AuthorizedWorkspace {
     pub fn create_dir_all(&self, path: &str) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        self.check_write_guard(&rel, path)?;
         root.create_dir_all(&rel).map_err(|e| file_error("create", path, e))
+    }
+
+    pub(crate) fn open_export_dir(&self, path: &str) -> Result<Dir, AutomationError> {
+        let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        if path == "." {
+            self.check_guard(self.write_path.as_deref(), Path::new(""), path)?;
+            return root.try_clone().map_err(|error| file_error("open", path, error));
+        }
+
+        self.create_dir_all(path)?;
+        root.open_dir(relative_path(path)?).map_err(|error| file_error("open", path, error))
+    }
+
+    pub(crate) fn check_export_target(&self, path: &str) -> Result<(), AutomationError> {
+        self.check_write_guard(&relative_path(path)?, path)
     }
 }
 
@@ -82,6 +180,7 @@ fn open_root(path: Option<&Path>, authority: &str) -> Result<Option<Arc<Dir>>, A
     if path.as_os_str().is_empty() {
         return Err(bad(format!("the automation {authority} root is empty")));
     }
+
     let dir =
         Dir::open_ambient_dir(path, ambient_authority()).map_err(|e| AutomationError::Io(format!("cannot open {authority} root `{}`: {e}", path.display())))?;
     Ok(Some(Arc::new(dir)))
@@ -93,22 +192,28 @@ pub fn relative_path(raw: &str) -> Result<PathBuf, AutomationError> {
     if raw.is_empty() {
         return Err(reject("empty"));
     }
+
     if raw.contains('\\') {
         return Err(reject("backslash"));
     }
+
     if raw.starts_with('/') {
         return Err(reject("absolute"));
     }
+
     if raw.contains(':') {
         return Err(reject("drive, scheme or stream prefix"));
     }
+
     for c in raw.split('/') {
         if c.is_empty() || c == "." || c == ".." {
             return Err(reject("empty, `.` or `..` component"));
         }
+
         if c.ends_with(['.', ' ']) || c.chars().any(char::is_control) {
             return Err(reject("component ends in a dot or space, or has control characters"));
         }
+
         let stem = c.split('.').next().unwrap_or(c).to_ascii_uppercase();
         let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|ch: char| ch.is_ascii_digit()));
@@ -132,6 +237,18 @@ const HOST_PATH_KEYS: [&str; 2] = ["path", "dir"];
 
 /// Refuses engine commands that would reach host paths around the workspace roots, so clients use the workspace tools
 pub fn authorize_command(id: &str, params: &Value) -> Result<(), AutomationError> {
+    // The Resources Updater reads the files a project names, which may lie outside the read root
+    if matches!(id, "resource.status" | "resource.update" | "resource.relink") {
+        return Err(bad(format!(
+            "`{id}` reads the image files the project names on this machine, so it is disabled for automation; re-import changed files with resource_import"
+        )));
+    }
+
+    // Without `dir` they use the window's own autosave folder, whose paths and saved projects lie outside the roots
+    if matches!(id, "project.autosaves" | "project.autosave.discard") {
+        return Err(bad(format!("`{id}` reads the autosave folder of this machine, so it is disabled for automation")));
+    }
+
     let has_path = names_host_path(params) || params.get("files").and_then(Value::as_array).is_some_and(|files| files.iter().any(names_host_path));
 
     // `file.save` is refused even without a path: a headless session's path is workspace-relative, not a host path
@@ -149,9 +266,52 @@ pub fn authorize_command(id: &str, params: &Value) -> Result<(), AutomationError
     }
 }
 
+/// `path` as the file system resolves it: its deepest existing folder canonical (the letter case on
+/// disk, links followed), the components below that as given.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut found) = std::fs::canonicalize(existing) {
+            found.extend(rest.iter().rev());
+            return found;
+        }
+
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `path` lies in `folder` (both [`resolved`]). Windows and macOS volumes usually ignore
+/// letter case, so there the names below the existing part compare without it.
+fn is_within(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|want| {
+        parts.next().is_some_and(
+            |got| {
+                if cfg!(any(windows, target_os = "macos")) { got.as_os_str().eq_ignore_ascii_case(want.as_os_str()) } else { got == want }
+            },
+        )
+    })
+}
+
 /// Whether `params` names a host path or folder at its own top level
 fn names_host_path(params: &Value) -> bool {
     HOST_PATH_KEYS.iter().any(|key| params.get(key).is_some_and(|value| !value.is_null()))
+}
+
+/// All of `file`'s `len` bytes; memory the system cannot give is an error, not an abort
+pub(crate) fn read_file(file: impl Read, len: u64, path: &str) -> Result<Vec<u8>, AutomationError> {
+    // A file that grows or shrinks during the read is an error, never part of it
+    texturecraft_engine::formats::read_whole(file, len, Path::new(path)).map_err(|e| match e {
+        texturecraft_engine::formats::FormatError::Io(e) => AutomationError::Io(format!("cannot read {path}: {e}")),
+        e => bad(e.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -167,6 +327,14 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let ws = AuthorizedWorkspace::new(Some(&inside), Some(&inside)).unwrap();
         (inside, outside, ws)
+    }
+
+    /// A file that grows while it is read is an error, not the part read so far
+    #[test]
+    fn a_file_that_grows_while_it_is_read_is_an_error() {
+        let error = read_file(&b"pixels and more"[..], 6, "map.png").unwrap_err();
+
+        assert!(error.to_string().contains("changed while it was read"), "{error}");
     }
 
     #[test]
@@ -227,6 +395,7 @@ mod tests {
             eprintln!("skipping: cannot create a junction");
             return;
         }
+
         assert!(ws.read("junction/secret.txt").is_err());
         assert!(ws.write("junction/new.txt", b"x").is_err());
         assert!(!outside.join("new.txt").exists());
@@ -238,14 +407,24 @@ mod tests {
         for id in ["file.open", "file.new", "file.save", "file.saveAs", "file.saveCopy", "file.exportTextures"] {
             assert!(authorize_command(id, &json!({})).is_err(), "{id}");
         }
-        for id in ["resource.import", "material.save", "material.load", "anything.new"] {
+        for id in ["resource.import", "material.save", "material.load", "mask.smart.create", "mask.smart.apply", "anything.new"] {
             assert!(authorize_command(id, &json!({"path": "/etc/x"})).is_err(), "{id}");
             assert!(authorize_command(id, &json!({"dir": "/etc"})).is_err(), "{id}");
         }
         assert!(authorize_command("file.reimportMesh", &json!({"path": "/etc/x.obj"})).is_err());
         assert!(authorize_command("file.reimportMesh", &json!({})).is_ok());
         assert!(authorize_command("file.close", &json!({})).is_ok());
+        for id in ["resource.status", "resource.update", "resource.relink"] {
+            let error = authorize_command(id, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("reads the image files"), "{id}: {error}");
+        }
         assert!(authorize_command("layer.add.fill", &json!({"color": "#ff0000", "path": null})).is_ok());
+    }
+
+    #[test]
+    fn the_autosave_folder_is_denied_even_without_a_dir() {
+        assert!(authorize_command("project.autosaves", &json!({})).is_err());
+        assert!(authorize_command("project.autosave.discard", &json!({"path": "copy.tcraft"})).is_err());
     }
 
     #[test]

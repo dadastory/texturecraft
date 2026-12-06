@@ -134,6 +134,7 @@ fn inverse(m: &M3) -> Option<M3> {
     if det.abs() < 1e-12 || !det.is_finite() {
         return None;
     }
+
     let mut o = [[0.0; 3]; 3];
     for (i, row) in o.iter_mut().enumerate() {
         for (j, v) in row.iter_mut().enumerate() {
