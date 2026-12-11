@@ -27,6 +27,8 @@ jobs:
     with:
       tooling-revision: main
       app-name: texturecraft
+      web-packages: true
+      trunk-version: "0.22.2"
       manual-actors: '["bflatastic","dylanmtaylor","echelon","FredApps","skylartaylor"]'
       craft-fonts-ref: aced4137c022f1f587624d48e81ec77e1914a9cc
       # One producer run builds every listed platform for one all-or-nothing release. The pin is the
