@@ -218,7 +218,7 @@ try {
   foreach ($row in (Read-Rows $database 'SELECT `Property`, `Signature_` FROM `AppSearch`' 2)) { $appSearch[$row[0]] = $row[1] }
   $locators = @{}
   foreach ($row in (Read-Rows $database 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5)) { $locators[$row[0]] = $row }
-  $appPaths = '^Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\[^\\]+\.exe$'
+  $appPaths = "^Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$([regex]::Escape($policy.id))\.exe$"
   # Suffix, how to match the key, key, value name, locator type (2 = raw value, 1 = file; the 64-bit flag is masked off).
   $searchContract = @(
     @('DIR',       'exact', "Software\$($policy.name)", 'InstallDir',    '2'),

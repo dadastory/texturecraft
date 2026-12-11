@@ -5,12 +5,12 @@ The first setup page offers installation for everyone. Scope is selected before 
 checks and directory costing. An update uses the existing context's remembered exact folder;
 `INSTALLFOLDER` supplied explicitly is never replaced. It is a secure MSI property so the
 chosen folder reaches the elevated installer. Silent machine updates pass `ALLUSERS=1`.
-A cross-context copy is refused; changing context means uninstalling the old copy first.
+A cross-context copy registered for the installing account or the machine is refused (a
+per-user copy in another account cannot be seen); changing context means uninstalling the old
+copy first.
 
-App registration follows the selected context. Existing optional shortcuts and file-handler
-choices stay app-owned. Uninstalling removes the program files and registrations only:
-preferences, plug-ins and crash-recovery copies in `%APPDATA%\TextureCraft` belong to the user and
-stay.
+App registration follows the selected context. The existing Start Menu shortcut and file
+associations are retained. Uninstall removes program files and registrations, not user data.
 
 ## Repeatable metadata tests
 
