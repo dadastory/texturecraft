@@ -17,11 +17,11 @@ use std::sync::{Mutex, PoisonError};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, BodyCx, LeastWidth, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Progress, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::Placed;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::{Draw, HAlign, PaintShape, TextRun};
 // PLAN: assumed `pass_elapsed(ctx: &egui::Context) -> f64` (seconds since the viewport's previous pass, 0 on a frame's later passes), from controls-w4's ui-contract runtime/frame.rs
 use craft::ui::runtime::frame::pass_elapsed;
@@ -1387,11 +1387,21 @@ pub(crate) fn card<'c>(app: &'c TextureCraftApp, out: &'c mut Option<CardEdit>) 
             edit.cpu = cpu.events.landed().copied().filter(|&on| on != settings.cpu);
         }
 
-        edit.save = Button::new(tr("Save render...")).enabled(ready).show(ui).clicks > 0;
-        edit.back = Button::new(tr("Back to painting")).show(ui).clicks > 0;
+        // Side by side, as the card had them before the move to craft-libs
+        Row::new().show(ui, |ui, _| {
+            edit.save = Button::new(tr("Save render...")).enabled(ready).show(ui).clicks > 0;
+            edit.back = Button::new(tr("Back to painting")).show(ui).clicks > 0;
+        });
         (edit != CardEdit::default()).then_some(edit)
     };
-    Some(Placed::container_with_output("render-card", GroupBox::new(tr("RENDERING"), None).fill(false).surface(SurfaceKind::Popup), body, out))
+    // A compact card at the top start of the view, as before the move to craft-libs: as wide as its content and at least
+    // a popup wide, not the view's width
+    Some(Placed::container_with_output(
+        "render-card",
+        Stack::new().least_width(LeastWidth::Popup),
+        move |ui: &mut Ui, _: &mut BodyCx<'_>| GroupBox::new(tr("RENDERING"), None).surface(SurfaceKind::Popup).show(ui, |ui, cx| body(ui, cx)).inner.flatten(),
+        out,
+    ))
 }
 
 /// Writes what the Rendering card changed in a pass: its settings, a save of the shown render and the return to
