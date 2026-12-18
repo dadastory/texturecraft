@@ -78,6 +78,8 @@ fn the_rendering_card_is_compact_with_its_buttons_side_by_side() {
     let back = harness.query_by_label("Back to painting").map(|node| node.rect()).expect("the card shows Back to painting");
     assert!(save.max.x <= back.min.x && save.y_range().intersects(back.y_range()), "the buttons stand side by side: {save:?} {back:?}");
     let samples = harness.query_all_by_label("Samples").map(|node| node.rect()).fold(save, |all, rect| all.union(rect));
-    let card = samples.union(back);
+    // Bounces is in the second column. The buttons alone stay close even when the card fills the view.
+    let bounces = harness.query_all_by_label("Bounces").map(|node| node.rect()).reduce(|a, b| a.union(b)).expect("the card shows Bounces");
+    let card = samples.union(back).union(bounces);
     assert!(card.width() < view.width() / 2.0, "the card takes a small part of the view's width: {card:?} in {view:?}");
 }

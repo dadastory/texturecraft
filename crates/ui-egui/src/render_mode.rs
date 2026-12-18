@@ -1394,11 +1394,11 @@ pub(crate) fn card<'c>(app: &'c TextureCraftApp, out: &'c mut Option<CardEdit>) 
         });
         (edit != CardEdit::default()).then_some(edit)
     };
-    // A compact card at the top start of the view, as before the move to craft-libs: as wide as its content and at least
-    // a popup wide, not the view's width
+    // The fields share the width offered to their row. Bound it to a dock column so they stay together
+    // and the card leaves the render visible, with room for both action labels.
     Some(Placed::container_with_output(
         "render-card",
-        Stack::new().least_width(LeastWidth::Popup),
+        Stack::new().width(LeastWidth::DockColumn),
         move |ui: &mut Ui, _: &mut BodyCx<'_>| GroupBox::new(tr("RENDERING"), None).surface(SurfaceKind::Popup).show(ui, |ui, cx| body(ui, cx)).inner.flatten(),
         out,
     ))
