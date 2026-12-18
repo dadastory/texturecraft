@@ -127,6 +127,7 @@ mod toolbar;
 mod user_smart_mask;
 mod view2d_navigation;
 mod view2d_tiles;
+mod view_mode_list;
 mod view_mode_picker;
 mod viewport_focus;
 mod window_menu_684;

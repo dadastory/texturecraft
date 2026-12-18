@@ -174,7 +174,8 @@ fn image_picker(app: &TextureCraftApp, ui: &mut Ui, at: Pos2, open: &mut bool) -
 /// The member's body: the `Select` and, under it, the image list "Other..." opens. The pick, if any, is for `apply`.
 fn member(app: &TextureCraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) -> Option<ViewChoice> {
     let entries = entries(app);
-    let mut select = Select::new(tr("View mode").to_owned(), Bind::given(current(app)), &entries).enabled(app.session.project_open);
+    // The list opens tall enough for every mode, down to Other…, as it always did
+    let mut select = Select::new(tr("View mode").to_owned(), Bind::given(current(app)), &entries).enabled(app.session.project_open).lists_every_option();
     if app.session.view == ViewMode::Image {
         select = select.unlisted_label(app.session.view_image.clone().unwrap_or_else(|| tr(OTHER).to_owned()));
     }
