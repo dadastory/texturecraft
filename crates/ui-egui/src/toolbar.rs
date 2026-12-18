@@ -2,20 +2,24 @@
 
 use std::ops::RangeInclusive;
 
-use craft::behavior::IconId;
+use craft::behavior::{ColumnWidth, IconId};
+use craft::theme::ControlSize;
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, BodyCx, Entry, MemoProps, PlainData, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Tracked, Trigger};
+use craft::ui::contract::{
+    Bind, BodyCx, Entry, Gap, LeastWidth, MemoProps, PlainData, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Tracked, Trigger,
+};
 use craft::ui::display::{Divider, Icon, Shade, Text};
-use craft::ui::form::{SliderField, SliderFieldLayout};
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::rails::{LastUsed, RailFooter, RailTool as RailEntry, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::CommandRef;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::focus::FocusRequest;
+use craft::ui::style::TypeRole;
+use craft::ui::value_drag::Slider;
 use egui::Ui;
 use serde_json::json;
 use texturecraft_engine::{FillMode, Tool};
@@ -189,17 +193,23 @@ fn rotation_menu(app: &mut TextureCraftApp, ui: &mut Ui, enabled: bool) {
     });
 }
 
-/// A percent slider of the top bar over `range`: the value a drag, a step or typing proposed this pass
-fn percent_field(ui: &mut Ui, label: &'static str, value: f32, range: RangeInclusive<f32>) -> Option<f32> {
-    bar_field(ui, label, value, range, "%")
-}
+/// The caption line of a top bar setting: its name at the start, its value at the end.
+const CAPTION_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::Content];
 
-/// A slider and number on one line, as the top bar shows its settings, in `unit`
-fn bar_field(ui: &mut Ui, label: &'static str, value: f32, range: RangeInclusive<f32>, unit: &'static str) -> Option<f32> {
+/// A setting of the top bar over `range`, as the bar showed it before the move to craft-libs: its name at the start and
+/// its value as plain text at the end of one caption line, a short slider under them, all within the bar's height. The
+/// value a drag or a step proposed this pass
+fn bar_field(ui: &mut Ui, label: &'static str, value: f32, range: RangeInclusive<f32>) -> Option<f32> {
     let range = f64::from(*range.start())..=f64::from(*range.end());
-    let edit = SliderField::new(label, Bind::given(f64::from(value)), range).layout(SliderFieldLayout::Inline).short(true).unit(unit).show(ui);
+    let shown = Stack::new().width(LeastWidth::Strip).gap(Gap::None).show(ui, |ui, _| {
+        Grid::new(&CAPTION_COLUMNS).show(ui, |ui, _| {
+            Text::new(label).role(TypeRole::Caption).show(ui);
+            Text::new(format!("{value:.0}")).role(TypeRole::Caption).show(ui);
+        });
+        Slider::new(Bind::given(f64::from(value)), range.clone()).label(label).size(ControlSize::Sm).short(true).show(ui)
+    });
     // The engine keeps brush settings in f32
-    edit.value().map(|value| *value as f32)
+    shown.inner.as_ref().and_then(|edit| edit.value()).map(|value| *value as f32)
 }
 
 /// The lazy mouse distance a toggle sets: off when on, else the default distance
@@ -219,16 +229,16 @@ pub(crate) fn tool_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
     match tool {
         Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Smudge | Tool::Clone | Tool::Path => {
             let brush = app.session.tool.brush.clone();
-            if let Some(size) = percent_field(ui, tr("Size"), brush.size / MAX_BRUSH_SIZE * PERCENT, SIZE_PERCENT) {
+            if let Some(size) = bar_field(ui, tr("Size"), brush.size / MAX_BRUSH_SIZE * PERCENT, SIZE_PERCENT) {
                 app.run("tool.brush", json!({"size": size}));
             }
-            if let Some(flow) = percent_field(ui, tr("Flow"), brush.flow * PERCENT, FRACTION_PERCENT) {
+            if let Some(flow) = bar_field(ui, tr("Flow"), brush.flow * PERCENT, FRACTION_PERCENT) {
                 app.run("tool.brush", json!({"flow": flow}));
             }
-            if let Some(opacity) = percent_field(ui, tr("Stroke opacity"), brush.opacity * PERCENT, FRACTION_PERCENT) {
+            if let Some(opacity) = bar_field(ui, tr("Stroke opacity"), brush.opacity * PERCENT, FRACTION_PERCENT) {
                 app.run("tool.brush", json!({"opacity": opacity}));
             }
-            if let Some(spacing) = percent_field(ui, tr("Spacing"), brush.spacing * PERCENT, SPACING_PERCENT) {
+            if let Some(spacing) = bar_field(ui, tr("Spacing"), brush.spacing * PERCENT, SPACING_PERCENT) {
                 app.run("tool.brush", json!({"spacing": spacing}));
             }
 
@@ -238,7 +248,7 @@ pub(crate) fn tool_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
             if lazy.edit.value().is_some() {
                 app.run("tool.brush", json!({"lazy": toggled_lazy_distance(brush.lazy)}));
             }
-            if lazy_on && let Some(distance) = bar_field(ui, tr("Distance"), brush.lazy, LAZY_DISTANCE_PX, "px") {
+            if lazy_on && let Some(distance) = bar_field(ui, tr("Distance"), brush.lazy, LAZY_DISTANCE_PX) {
                 app.run("tool.brush", json!({"lazy": distance}));
             }
 
@@ -250,7 +260,7 @@ pub(crate) fn tool_controls(app: &mut TextureCraftApp, ui: &mut Ui) {
             if tool == Tool::Smudge {
                 Divider::vertical().show(ui);
                 let strength = app.session.tool.smudge_strength * PERCENT;
-                if let Some(strength) = percent_field(ui, tr("Strength"), strength, FRACTION_PERCENT) {
+                if let Some(strength) = bar_field(ui, tr("Strength"), strength, FRACTION_PERCENT) {
                     app.run("tool.brush", json!({"smudgeStrength": strength}));
                 }
             }
