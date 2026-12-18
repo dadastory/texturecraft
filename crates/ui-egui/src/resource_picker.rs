@@ -10,7 +10,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, BodyCx, CollectionEvent, MemoKey, MemoProps, ShowCollection as _};
 use craft::ui::patterns::presets::{PresetFns, PresetPicker, PresetPickerOutput, PresetRow, PresetSource, ThumbInfo};
-use craft::ui::primitives::{ContentPainterCx, WellFill};
+use craft::ui::primitives::{ContentPainterCx, FacePaint, WellFill};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::memory::with_session;
 use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
@@ -97,6 +97,12 @@ fn never<K>(_: &PickerRows<'_, K>, _: &RowKey<K>) -> bool {
 /// Paints the picture of the tile `info` names
 fn paint_thumb<K: Eq + Hash>(inputs: &PickerRows<'_, K>, cx: &ContentPainterCx, rect: Rect, info: ThumbInfo<'_, RowKey<K>>) {
     let Some(picture) = inputs.index.get(info.key).and_then(|at| inputs.pictures.get(*at)).map(|(_, picture)| picture) else { return };
+    paint_picture(inputs.thumbs, cx, rect, picture);
+}
+
+/// Paints `picture` in `rect`: a tile's, or the current item's on the field's face. A glyph or import tile paints
+/// nothing here; its row carries its icon.
+fn paint_picture(thumbs: &Thumbs, cx: &ContentPainterCx, rect: Rect, picture: &TilePicture) {
     match picture {
         TilePicture::Shape(alpha, hardness) => {
             cx.with_draw(|draw| draw.swatch_well(rect, CornerRadius::ZERO, WellFill::Color(Srgba::from(egui::Color32::BLACK))));
@@ -109,10 +115,25 @@ fn paint_thumb<K: Eq + Hash>(inputs: &PickerRows<'_, K>, cx: &ContentPainterCx, 
         TilePicture::Glyph(_) | TilePicture::Import => {}
         other => {
             if let Some(key) = other.thumb_key() {
-                inputs.thumbs.paint(cx, rect, &key);
+                thumbs.paint(cx, rect, &key);
             }
         }
     }
+}
+
+/// The face picture of the field holding `current`: the picture of its item, whichever tab lists it, so a slot card shows
+/// its alpha, generator or texture as v0.7.4's slots did. None when no tab lists it (the caller's `value_face` shows an
+/// unlisted value) or its tile is a glyph, which has no picture of its own.
+fn current_face<K: Eq>(tabs: &[PickerTab<K>], current: Option<&K>, thumbs: &Thumbs) -> Option<FacePaint> {
+    let current = current?;
+    let picture = tabs.iter().flat_map(PickerTab::items).find(|item| &item.id == current).map(|item| item.picture.clone())?;
+    if matches!(picture, TilePicture::Glyph(_) | TilePicture::Import) {
+        return None;
+    }
+    // The face is drawn again when its picture changes: the key is the picture's inputs
+    let key = MemoKey::of(&picture) as u64;
+    let thumbs = thumbs.clone();
+    Some(FacePaint::new(key, move |cx, rect| paint_picture(&thumbs, cx, rect, &picture)))
 }
 
 /// A tab's rows, and the picture of each item row
@@ -250,6 +271,7 @@ pub(crate) fn show<K: Value + Eq + Hash + MemoProps + Send + Sync + 'static>(
         }
     };
 
+    let face = current_face(tabs, current.as_ref(), thumbs);
     let picker = PresetPicker::new(label, Bind::given(current.clone().map(RowKey::Item)), &source, Bind::bound(&mut memory.state))
         .head(head)
         .columns(COLUMNS)
@@ -257,6 +279,11 @@ pub(crate) fn show<K: Value + Eq + Hash + MemoProps + Send + Sync + 'static>(
         .caption_place(CaptionPlace::BelowWrapped)
         .toolbar(true)
         .search(true);
+    // The caller's configure may set a face of its own over this one
+    let picker = match face {
+        Some(face) => picker.face_thumb(face),
+        None => picker,
+    };
     let out = configure(picker).show(ui).map_keys(|key| match key {
         RowKey::Item(id) => Some(id),
         RowKey::Group(_) => None,
@@ -271,4 +298,40 @@ pub(crate) fn show<K: Value + Eq + Hash + MemoProps + Send + Sync + 'static>(
     }
     with_session(&ctx, id, |kept: &mut ResourcePickerMemory<K>| *kept = memory);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use texturecraft_engine::paint::BrushAlpha;
+
+    use super::*;
+    use crate::picker_group::PickerGroup;
+    use crate::resource_picker_item::ResourcePickerItem;
+
+    fn item(id: u32, picture: TilePicture) -> ResourcePickerItem<u32> {
+        ResourcePickerItem { id, label: format!("item {id}"), caption: None, picture }
+    }
+
+    fn tab(items: Vec<ResourcePickerItem<u32>>) -> PickerTab<u32> {
+        PickerTab { icon: IconId::new("contrast"), name: "tab", groups: vec![PickerGroup { header: None, items }] }
+    }
+
+    /// A slot card shows the picture of what it holds, as v0.7.4's slots did (the Alpha slot's round shape, #1335),
+    /// whichever tab lists it; a glyph tile or a value no tab lists leaves the face to the caller
+    #[test]
+    fn the_face_shows_the_current_items_picture_from_any_tab() {
+        let thumbs = Thumbs::new(&egui::Context::default(), Arc::default());
+        let tabs = [
+            tab(vec![item(1, TilePicture::Glyph(IconId::new("plus")))]),
+            tab(vec![item(2, TilePicture::Shape(BrushAlpha::Round, 0.5)), item(3, TilePicture::Import)]),
+        ];
+
+        assert!(current_face(&tabs, Some(&2), &thumbs).is_some(), "the item on the second tab shows its picture");
+        assert!(current_face(&tabs, Some(&1), &thumbs).is_none(), "a glyph tile has no picture to show");
+        assert!(current_face(&tabs, Some(&3), &thumbs).is_none(), "the import tile has no picture to show");
+        assert!(current_face(&tabs, Some(&9), &thumbs).is_none(), "a value no tab lists is the caller's to show");
+        assert!(current_face(&tabs, None, &thumbs).is_none(), "an empty slot shows no picture");
+    }
 }

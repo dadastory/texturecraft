@@ -141,7 +141,8 @@ pub(crate) fn brush_preview_band(app: &TextureCraftApp, ui: &mut Ui) {
         Picture::painter(tr("Brush preview"), ThumbAspect::SQUARE, |cx, rect| {
             let half_width = rect.width() * 0.5;
             // The store fits the stroke picture inside its cell at the picture's own aspect
-            app.thumbs.paint(cx, Rect::from_min_size(rect.min, vec2(half_width, rect.height())), &stroke);
+            // Solid on the band's dark fill, as v0.7.4 drew it: a white stroke over the light transparency grid hardly reads
+            app.thumbs.paint_on_surface(cx, Rect::from_min_size(rect.min, vec2(half_width, rect.height())), &stroke);
             if let Some(sphere) = look.sphere {
                 let center = pos2(rect.left() + half_width * 1.5, rect.center().y);
                 paint_material_sphere(&cx.painter, center, rect.height() * SPHERE_HEIGHT_SHARE, sphere.base_color, sphere.metallic, sphere.roughness);

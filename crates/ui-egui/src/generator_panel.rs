@@ -3,8 +3,9 @@
 use craft::behavior::IconId;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
+use craft::ui::list::ThumbSize;
 
 use craft::ui::patterns::presets::PickerField;
 use craft::ui::sections::Section;
@@ -132,7 +133,8 @@ fn preview_of(app: &TextureCraftApp, generator: &Generator, solo: Option<usize>)
 pub(crate) fn preview_button(app: &mut TextureCraftApp, ui: &mut Ui, effect: u64, generator: &Generator, solo: Option<usize>) {
     let open = app.ui.windows.generator_preview.as_ref().is_some_and(|preview| preview.effect == effect);
     let clicked = {
-        let picture = preview_picture(app, effect, generator, solo);
+        // As large as v0.7.4's preview ball beside the sliders, not an icon
+        let picture = preview_picture(app, effect, generator, solo).extent(PictureSize::Sample(ThumbSize::Large));
         // PLAN: assumed `Button::picture_face(picture)`, the variant whose face is the picture at the size its row gives (L-146 decision 65, controls-w4)
         let shown = Button::new(tr("Enlarge preview")).picture_face(picture).selected(open).show(ui);
         shown.clicked().then_some(shown.response.rect)

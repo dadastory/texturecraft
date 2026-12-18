@@ -222,7 +222,8 @@ fn parameter_rows(ui: &mut Ui, app: &TextureCraftApp, edits: &mut Map<String, Va
         // PLAN: assumed `Stack::surface(SurfaceKind)` (ContainerProps::surface) for the well under the picture
         Stack::new().surface(craft::ui::style::SurfaceKind::Well).show(ui, |ui, _| {
             let picture = app.thumbs.picture(tr("Alpha shape").to_owned(), AppThumbKey::brush(BrushPicture::alpha(brush, image, tint), "alpha-sheet"));
-            picture.checker(false).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+            // As large as v0.7.4's picture beside Hardness, Roundness and Size, not an icon
+            picture.checker(false).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
         });
         Stack::new().show(ui, |ui, _| {
             moved.push(("hardness", number(ui, n_("Hardness"), percent(brush.hardness), HARDNESS_PERCENT_RANGE, None, 0)));

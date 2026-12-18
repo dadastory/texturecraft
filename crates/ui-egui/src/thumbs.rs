@@ -15,7 +15,8 @@ use craft::ui::contract::{MemoKey, MemoProps};
 use craft::ui::display::Picture;
 use craft::ui::list::ThumbAspect;
 use craft::ui::primitives::{
-    ContentPainterCx, LoadFailure, LoadedPicture, Priority, Revision, TextureStoreOptions, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+    ContentPainterCx, LoadFailure, LoadedPicture, Priority, Revision, TextureStoreOptions, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource,
+    ThumbnailOptions, Thumbnails,
 };
 use craft::ui::runtime::env::Label;
 use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureId, TextureOptions};
@@ -665,6 +666,15 @@ impl Thumbs {
     /// Paints `key`'s picture fitted into `rect`; false when there is nothing to paint, and the caller paints its own tile.
     pub(crate) fn paint(&self, cx: &ContentPainterCx, rect: Rect, key: &AppThumbKey) -> bool {
         self.store(key).paint_cell(cx, rect, &*self.source, key, None)
+    }
+
+    /// [`Self::paint`] straight on the surface under `rect`, with no transparency grid behind the picture: the brush
+    /// preview's stroke, which v0.7.4 drew solid on the band's dark fill
+    pub(crate) fn paint_on_surface(&self, cx: &ContentPainterCx, rect: Rect, key: &AppThumbKey) -> bool {
+        let store = self.store(key);
+        let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
+        let state = store.state(cx.painter.ctx(), &*self.source, key, &request, key.priority);
+        store.paint(cx, rect, &state, &ThumbPaint::default().checker(false))
     }
 
     /// The texture of `key`'s picture for a cell `points` wide, asked at `priority`; None until one is ready.

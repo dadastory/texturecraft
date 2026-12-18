@@ -14,8 +14,10 @@ use craft::ui::buttons::Button;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::PictureSize;
 use craft::ui::form::{FieldDecimals, SliderField};
 use craft::ui::layout_components::Row;
+use craft::ui::list::ThumbSize;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::patterns::presets::PickerField;
 use craft::ui::pickers::Select;
@@ -143,7 +145,8 @@ fn material_rows(app: &mut TextureCraftApp, ui: &mut Ui, fill: &Fill, base: &Val
     let thumbs = &app.thumbs;
     let picked = Row::new()
         .show(ui, |ui, _| {
-            let _ = orb_picture(tr("Material preview"), shown, (salt, "orb"), thumbs).show(ui);
+            // As large as v0.7.4's preview sphere beside the Material / Channels switch, not a dot
+            let _ = orb_picture(tr("Material preview"), shown, (salt, "orb"), thumbs).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
             Segmented::new(tr("Material mode"), Bind::given(mode), &modes).show(ui).events.committed().copied()
         })
         .inner
