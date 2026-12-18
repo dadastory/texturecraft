@@ -23,6 +23,7 @@ use texturecraft_engine::thumbs::ThumbSnapshots;
 use texturecraft_engine::{Session, StackTarget};
 
 use crate::TextureCraftApp;
+use crate::i18n::tr;
 use crate::shelf::ShelfDrag;
 
 pub(crate) use tree::{LayerKey, LayersModel, TAG_LABELS};
@@ -137,6 +138,8 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
                 .deletable(false)
                 .footer(LayersFooter::Off)
                 .eye_alt(EyeAlt::Host)
+                // As the eye always told: what a click, an Alt+click and an Alt+Shift+click on it do
+                .eye_tooltip(format!("{}\n{}", tr("Show or hide the layer"), tr("Alt+click: show only this layer. Alt+Shift+click: without its mask.")))
                 // A double click anywhere on a row's name renames it; TextureCraft rows have no activation there
                 .rename_on(RenameOn::Column)
                 .label_colors(&TAG_LABELS)
