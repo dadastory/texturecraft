@@ -483,6 +483,20 @@ class NightlyInstalledPolicy(unittest.TestCase):
                     self.assertEqual(set(job), {"name", "app_id", "applicability"})
                     self.assertEqual((job["app_id"], job["applicability"]), (15368, "required"))
 
+    def test_required_gate_jobs_are_the_legs_main_pushes_run(self):
+        # The reusable gate names each leg after its runner, and main pushes may use other runners
+        # than pull requests, so a required job must name a runner main actually uses.
+        source = (ROOT / ".github/workflows/ci.yml").read_text()
+        os_line = re.search(r"(?m)^\s+os: (.+)$", source).group(1)
+        main_branch = re.fullmatch(
+            r"\$\{\{ github\.ref == 'refs/heads/main' && github\.event_name != 'pull_request' && '(\[.*?\])' \|\| '\[.*?\]' \}\}",
+            os_line)
+        main_legs = json.loads(main_branch.group(1) if main_branch else os_line.strip("'"))
+        rows = [row for row in self.policy["candidate_policy"]["required_workflows"]
+                if row["workflow_path"] == ".github/workflows/ci.yml"]
+        gates = {job["name"] for row in rows for job in row["jobs"] if job["name"].startswith("gate / gate (")}
+        self.assertEqual(gates, {"gate / gate (%s)" % leg for leg in main_legs})
+
     def test_a_path_filter_after_a_blank_line_is_still_rejected(self):
         workflow = "on:\n  push:\n    branches: [main]\n\n    paths: ['src/**']\n  workflow_dispatch: {}\n"
         block = push_block(workflow)
