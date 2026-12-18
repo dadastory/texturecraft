@@ -4,8 +4,8 @@ use craft::behavior::IconId;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Entry, PopupKind, Props as _, Show as _, Trigger};
 use craft::ui::menu::Menu;
-use craft::ui::primitives::IconSpec;
 use craft::ui::patterns::presets::PresetView;
+use craft::ui::primitives::IconSpec;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 
