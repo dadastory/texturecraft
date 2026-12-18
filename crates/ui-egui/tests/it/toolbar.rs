@@ -38,6 +38,7 @@ fn brush_settings_are_named_over_their_sliders() {
         .build_eframe(|creation| TextureCraftApp::new(creation, session));
     harness.state_mut().ui.prefs.language = "en".into();
     harness.state_mut().session.tool.tool = texturecraft_engine::Tool::Paint;
+    harness.state_mut().session.tool.brush.flow = 0.0025;
     harness.run_steps(SETTLE_FRAMES + 2);
 
     // The bar's sliders lie above the views, whose top the 3D view reports
@@ -49,6 +50,12 @@ fn brush_settings_are_named_over_their_sliders() {
             .into_iter()
             .any(|text| text.bottom() <= slider.top() + 1.0 && text.left() < slider.right() && text.right() > slider.left());
         assert!(over, "{name} is written over its slider {slider:?}");
+        if name == "Flow" {
+            assert!(
+                painted_text(&harness, "0.25").iter().any(|text| text.bottom() <= slider.top() + 1.0 && text.x_range().intersects(slider.x_range())),
+                "a quarter percent flow must not read as zero"
+            );
+        }
     }
 }
 

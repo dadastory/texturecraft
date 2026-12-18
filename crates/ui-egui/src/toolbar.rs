@@ -204,7 +204,15 @@ fn bar_field(ui: &mut Ui, label: &'static str, value: f32, range: RangeInclusive
     let shown = Stack::new().width(LeastWidth::Strip).gap(Gap::None).show(ui, |ui, _| {
         Grid::new(&CAPTION_COLUMNS).show(ui, |ui, _| {
             Text::new(label).role(TypeRole::Caption).show(ui);
-            Text::new(format!("{value:.0}")).role(TypeRole::Caption).show(ui);
+            // Keep the compact integer captions, but never label a nonzero brush setting as zero.
+            let caption = if value > 0.0 && value < 0.01 {
+                String::from("<0.01")
+            } else if value > 0.0 && value < 1.0 {
+                format!("{value:.2}")
+            } else {
+                format!("{value:.0}")
+            };
+            Text::new(caption).role(TypeRole::Caption).show(ui);
         });
         Slider::new(Bind::given(f64::from(value)), range.clone()).label(label).size(ControlSize::Sm).short(true).show(ui)
     });
