@@ -104,7 +104,12 @@ fn the_thumbnail_size_menu_switches_to_the_list() {
 
     button(&harness, "Thumbnail size").click();
     harness.run_steps(2);
-    harness.get_all_by_label("List").last().unwrap().click();
+    for label in ["Small", "Medium", "Large", "List"] {
+        let choice = harness.get_by_role_and_label(egui::Role::MenuItemRadio, label);
+        let selected = if label == "Medium" { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False };
+        assert_eq!(choice.accesskit_node().toggled(), Some(selected), "{label} reports whether it is the current size");
+    }
+    harness.get_by_role_and_label(egui::Role::MenuItemRadio, "List").click();
     harness.run_steps(3);
 
     assert_eq!(harness.state().ui.shelf_view, texturecraft_ui_egui::shelf_view::ShelfView::List);

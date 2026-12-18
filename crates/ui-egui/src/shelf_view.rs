@@ -52,10 +52,10 @@ pub(crate) fn menu(app: &mut TextureCraftApp, ui: &mut Ui) {
     let current = app.ui.shelf_view;
     let icon = VIEWS.iter().find(|(view, _, _)| *view == current).map_or("grid_small", |(_, icon, _)| icon);
     let button = IconButton::new(IconId::new(icon)).label(tr("Thumbnail size")).tooltip(tr("Thumbnail size")).popup(PopupKind::Menu).show(ui);
-    // Each choice shows its icon, as the menu always did; the current one keeps its check, with no radio column
+    // Keep the choices in one radio group so keyboard focus starts on the current size.
     let entries: Vec<Entry<ShelfView>> =
         VIEWS.iter().map(|(view, icon, label)| Entry::new(*view, tr(label)).icon(IconSpec::svg(IconId::new(icon))).checked(*view == current)).collect();
-    let pick = Menu::new(tr("Thumbnail size")).opened_by(&button.response, Trigger::Press).pick(ui, &entries);
+    let pick = Menu::new(tr("Thumbnail size")).values().opened_by(&button.response, Trigger::Press).pick(ui, &entries);
     if let Some(view) = pick.picked {
         app.ui.shelf_view = view;
     }
