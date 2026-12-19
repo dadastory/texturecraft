@@ -51,7 +51,6 @@ class VersionFromAsset(unittest.TestCase):
             f"texturecraft-0.24.0-macos-aarch64-nightly.zip",
             f"texturecraft-{version.upper()}-macos-aarch64-nightly.zip",
             f"photocraft-{version}-macos-aarch64-nightly.zip",
-            f"texturecraft-{version}-macos-x86_64-nightly.zip",
             f"texturecraft-{version}-macos-aarch64-nightly.zip.sig",
         ]:
             self.assertFalse(self.check(name), name)
@@ -380,6 +379,32 @@ class Build(unittest.TestCase):
             self.assertTrue(stat.S_ISREG(mode) and mode & stat.S_IXUSR)
         result = f.run("nightly-verify.sh", "--input", archive, "--expect", "unsigned", **dict.fromkeys(SECRETS))
         self.assertEqual(result.returncode, 0, result.stdout)
+
+
+
+class SplitMacArchitecture(unittest.TestCase):
+    def test_each_asset_maps_to_its_exact_cpu(self):
+        lib = Path(__file__).with_name("nightly-lib.sh")
+        for arch, cpu in (("aarch64", "arm64"), ("x86_64", "x86_64")):
+            with self.subTest(arch=arch):
+                asset = f"texturecraft-{VERSION}-macos-{arch}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; mac_nightly_version_from_asset "$2"; mac_nightly_cpu "$3"',
+                     "bash", str(lib), asset, arch], check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [VERSION, cpu])
+
+    def test_signer_rejects_crossed_archive_and_requested_architecture(self):
+        sign = Path(__file__).with_name("nightly-sign.sh")
+        for requested, actual in (("aarch64", "x86_64"), ("x86_64", "aarch64")):
+            with self.subTest(requested=requested):
+                asset = f"/texturecraft-{VERSION}-macos-{actual}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", str(sign), "--arch", requested, "--input", asset,
+                     "--output", "/tmp" + asset], capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive architecture differs from --arch", result.stderr)
 
 
 if __name__ == "__main__":
