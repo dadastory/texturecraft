@@ -55,8 +55,16 @@ fn brush_settings_are_named_over_their_sliders() {
                 painted_text(&harness, "0.25").iter().any(|text| text.bottom() <= slider.top() + 1.0 && text.x_range().intersects(slider.x_range())),
                 "a quarter percent flow must not read as zero"
             );
+            let value = painted_text(&harness, "0.25")
+                .into_iter()
+                .find(|text| text.bottom() <= slider.top() + 1.0 && text.x_range().intersects(slider.x_range()))
+                .expect("the Flow value");
+            assert!(value.center().x > slider.center().x, "the value belongs at the end of the track: {value:?} over {slider:?}");
         }
     }
+    harness.state_mut().session.tool.tool = texturecraft_engine::Tool::PolygonFill;
+    harness.run_steps(SETTLE_FRAMES);
+    assert_eq!(harness.state().viewport_rect.top(), views_top, "changing to a tool without sliders moved the view");
 }
 
 /// Guards that the status bar names the compositor mode with the reason app logic gives (the CPU fallback without a

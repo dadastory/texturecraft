@@ -8,7 +8,8 @@ use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, LeastWidth, MemoProps, PlainData, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Tracked, Trigger,
+    Bind, BodyCx, Entry, Gap, LeastHeight, LeastWidth, MemoProps, PlainData, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Tracked,
+    Trigger,
 };
 use craft::ui::display::{Divider, Icon, Shade, Text};
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -16,6 +17,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
 use craft::ui::rails::{LastUsed, RailFooter, RailTool as RailEntry, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::CommandRef;
+use craft::ui::runtime::env::Env;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::style::TypeRole;
@@ -68,7 +70,10 @@ pub(crate) fn paint_bar(app: &mut TextureCraftApp, ui: &mut Ui) {
         if warp_target.is_some() || tool_usable {
             Divider::vertical().show(ui);
         }
-        view_buttons(app, ui);
+        // Reserve the caption and track height even for a tool or layer without brush settings.
+        let tokens = &Env::of(ui).tokens;
+        let height = tokens.typography.get(TypeRole::Caption).line_height + tokens.size.control.sm;
+        Row::new().least_height(LeastHeight::Points(height)).show(ui, |ui, _| view_buttons(app, ui));
     });
 }
 
@@ -202,7 +207,7 @@ const CAPTION_COLUMNS: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::
 fn bar_field(ui: &mut Ui, label: &'static str, value: f32, range: RangeInclusive<f32>) -> Option<f32> {
     let range = f64::from(*range.start())..=f64::from(*range.end());
     let shown = Stack::new().width(LeastWidth::Strip).gap(Gap::None).show(ui, |ui, _| {
-        Grid::new(&CAPTION_COLUMNS).show(ui, |ui, _| {
+        Grid::new(&CAPTION_COLUMNS).fill_width().show(ui, |ui, _| {
             Text::new(label).role(TypeRole::Caption).show(ui);
             // Keep the compact integer captions, but never label a nonzero brush setting as zero.
             let caption = if value > 0.0 && value < 0.01 {
