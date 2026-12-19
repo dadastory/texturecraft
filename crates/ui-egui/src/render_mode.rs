@@ -14,15 +14,17 @@ use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::sync::{Mutex, PoisonError};
 
+use craft::theme::ControlSize;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, LeastWidth, Props as _, Show as _, ShowContainer as _};
+use craft::ui::choice::{Checkbox, ChoiceLook};
+use craft::ui::contract::{Bind, BodyCx, LeastWidth, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Progress, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::Placed;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::primitives::{Draw, HAlign, PaintShape, TextRun};
+use craft::ui::runtime::env::with_env;
 // PLAN: assumed `pass_elapsed(ctx: &egui::Context) -> f64` (seconds since the viewport's previous pass, 0 on a frame's later passes), from controls-w4's ui-contract runtime/frame.rs
 use craft::ui::runtime::frame::pass_elapsed;
 // PLAN: assumed path of `SurfaceKind`
@@ -1369,7 +1371,7 @@ pub(crate) fn card<'c>(app: &'c TextureCraftApp, out: &'c mut Option<CardEdit>) 
             Text::new(failure.clone()).tone(Tone::Bad).show(ui);
         }
 
-        Progress::new(samples as f32 / max as f32).show(ui);
+        Progress::new(samples as f32 / max as f32).sizing(Sizing::FillWidth).show(ui);
         Row::new().show(ui, |ui, _| {
             edit.max_samples = count_field(ui, tr("Samples"), settings.max_samples, texturecraft_render::trace::MAX_TRACE_SAMPLES);
             edit.bounces = count_field(ui, tr("Bounces"), settings.bounces, texturecraft_render::trace::MAX_BOUNCES);
@@ -1389,17 +1391,25 @@ pub(crate) fn card<'c>(app: &'c TextureCraftApp, out: &'c mut Option<CardEdit>) 
 
         // Side by side, as the card had them before the move to craft-libs
         Row::new().show(ui, |ui, _| {
-            edit.save = Button::new(tr("Save render...")).enabled(ready).show(ui).clicks > 0;
-            edit.back = Button::new(tr("Back to painting")).show(ui).clicks > 0;
+            edit.save = Button::new(tr("Save render...")).size(ControlSize::Sm).enabled(ready).show(ui).clicks > 0;
+            edit.back = Button::new(tr("Back to painting")).size(ControlSize::Sm).show(ui).clicks > 0;
         });
         (edit != CardEdit::default()).then_some(edit)
     };
-    // The fields share the width offered to their row. Bound it to a dock column so they stay together
+    // The fields share the width offered to their row. Bound it to a popover so they stay together
     // and the card leaves the render visible, with room for both action labels.
     Some(Placed::container_with_output(
         "render-card",
-        Stack::new().width(LeastWidth::DockColumn),
-        move |ui: &mut Ui, _: &mut BodyCx<'_>| GroupBox::new(tr("RENDERING"), None).surface(SurfaceKind::Popup).show(ui, |ui, cx| body(ui, cx)).inner.flatten(),
+        Stack::new().width(LeastWidth::Popover),
+        move |ui: &mut Ui, _: &mut BodyCx<'_>| {
+            with_env(
+                ui,
+                |overrides| {
+                    overrides.values.set(ChoiceLook::Well).set(craft::ui::buttons::PushButtonLook::Filled);
+                },
+                |ui| GroupBox::new(tr("RENDERING"), None).surface(SurfaceKind::Popup).show(ui, |ui, cx| body(ui, cx)).inner.flatten(),
+            )
+        },
         out,
     ))
 }

@@ -71,6 +71,8 @@ impl Slot {
 /// the height left shows only when its members fit that height (a card that scrolls takes it), and is not shown otherwise.
 pub(crate) struct ViewFurniture {
     slots: Vec<Slot>,
+    /// The rendering card can share the top line when every member fits.
+    render_card: Option<usize>,
     /// The gap between members and between lines.
     gap: f32,
     /// The inset from the view's edges.
@@ -80,7 +82,7 @@ pub(crate) struct ViewFurniture {
 impl ViewFurniture {
     /// A placement of the children in `slots`, with no gap and no inset until [`spaced`](Self::spaced) sets them.
     pub(crate) fn new(slots: Vec<Slot>) -> Self {
-        ViewFurniture { slots, gap: 0.0, pad: 0.0 }
+        ViewFurniture { slots, render_card: None, gap: 0.0, pad: 0.0 }
     }
 
     /// The placement with the theme's stack gap between members and lines and its regular pad around the view's edges.
@@ -158,13 +160,23 @@ impl ViewFurniture {
             }
         }
         let sizes = sizes.as_slice();
-        let mut lines: Vec<u8> = children.iter().map(|&member| self.slots[member].line).collect();
+        // Try the card beside the view controls. Keep its own line in a narrow pane or below notices.
+        let lift = self.render_card.filter(|&card| {
+            if !children.contains(&card) || children.iter().any(|&i| i != card && self.slots[i].align == SlotAlign::Start) {
+                return false;
+            }
+            let mut top: Vec<_> = children.iter().copied().filter(|&i| self.slots[i].line == 0).collect();
+            top.push(card);
+            self.columns(inner.width(), &top, sizes).len() == top.len()
+        });
+        let line_of = |i: usize| if Some(i) == lift { 0 } else { self.slots[i].line };
+        let mut lines: Vec<u8> = children.iter().map(|&member| line_of(member)).collect();
         lines.sort_unstable();
         lines.dedup();
 
         let mut offset = 0.0;
         for line in lines {
-            let on_line: Vec<usize> = children.iter().copied().filter(|&member| self.slots[member].line == line).collect();
+            let on_line: Vec<usize> = children.iter().copied().filter(|&member| line_of(member) == line).collect();
             let mut placed: Vec<(usize, f32, Vec2)> =
                 self.columns(inner.width(), &on_line, sizes).into_iter().map(|(member, x)| (member, x, sizes[member])).collect();
             let mut height = placed.iter().map(|&(_, _, size)| size.y).fold(0.0, f32::max);
@@ -380,8 +392,10 @@ fn arrange_members(app: &TextureCraftApp, ui: &mut Ui, view: NavView, canvas: Op
     members.add(solo_notice(app), Slot::new(Top, Start, 0));
     members.add(mode_notice(app, scene), Slot::new(Top, Start, 1));
     members.add(nav_buttons::placed(app, view, nav), Slot::new(Top, End, 0));
-    if scene {
-        members.add(render_mode::card(app, render), Slot::new(Top, Start, 2));
+    let mut render_card = None;
+    if scene && let Some(card) = render_mode::card(app, render) {
+        render_card = Some(members.slots.len());
+        members.add(Some(card), Slot::new(Top, Start, 2));
     }
     // The Baking card belongs to the 3D view, whose overlays it switches
     if baking && scene {
@@ -402,7 +416,8 @@ fn arrange_members(app: &TextureCraftApp, ui: &mut Ui, view: NavView, canvas: Op
 
     let Members { mut placed, slots } = members;
     // PLAN: viewport-w5's viewport-wide notice builds its `ViewFurniture` with `new` and must call `spaced(ui)` as this does.
-    let furniture = ViewFurniture::new(slots).spaced(ui);
+    let mut furniture = ViewFurniture::new(slots).spaced(ui);
+    furniture.render_card = render_card;
     arrange(ui, &furniture, &mut placed);
 }
 
@@ -504,6 +519,22 @@ mod tests {
             for b in &rects[at + 1..] {
                 assert!(!a.intersects(*b), "{context}: {a:?} overlaps {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_render_card_shares_the_top_only_when_the_view_controls_still_fit() {
+        let mut furniture = ViewFurniture::new(vec![Slot::new(SlotEdge::Top, SlotAlign::Centre, 0), Slot::new(SlotEdge::Top, SlotAlign::Start, 2)]);
+        furniture.render_card = Some(1);
+        // The viewport uses spaced(ui). Give stacked rows a gap so even their closed rects are disjoint.
+        furniture.gap = 4.0;
+        let sizes = [vec2(200.0, 30.0), vec2(230.0, 180.0)];
+        let mut rects = Vec::new();
+        for (width, shared) in [(900.0, true), (450.0, false)] {
+            furniture.place(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0)), &sizes, &mut rects);
+            assert_eq!(shown(&rects).len(), sizes.len());
+            assert_apart(&rects, "render card and view controls");
+            assert_eq!(rects[0].top() == rects[1].top(), shared);
         }
     }
 
