@@ -167,7 +167,7 @@ impl ViewFurniture {
             }
             let mut top: Vec<_> = children.iter().copied().filter(|&i| self.slots[i].line == 0).collect();
             top.push(card);
-            self.columns(inner.width(), &top, sizes).len() == top.len()
+            sizes[card].y <= remaining && self.columns(inner.width(), &top, sizes).len() == top.len()
         });
         let line_of = |i: usize| if Some(i) == lift { 0 } else { self.slots[i].line };
         let mut lines: Vec<u8> = children.iter().map(|&member| line_of(member)).collect();
@@ -536,6 +536,11 @@ mod tests {
             assert_apart(&rects, "render card and view controls");
             assert_eq!(rects[0].top() == rects[1].top(), shared);
         }
+
+        // A wide, shallow viewport can fit the controls alone, but the card would hide the entire row.
+        furniture.place(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 100.0)), &sizes, &mut rects);
+        assert!(rects[0].is_positive(), "keep the view controls when the card is too tall");
+        assert!(!rects[1].is_positive());
     }
 
     #[test]
