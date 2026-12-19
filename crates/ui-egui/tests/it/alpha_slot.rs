@@ -118,6 +118,13 @@ fn roundness_shows_only_for_the_round_shape() {
     let round = app_with_brush(BrushSettings::default());
     assert_eq!(roundness(&round), 1, "the Round shape has a roundness");
 
+    for name in ["Hardness", "Roundness", "Size X", "Size Y"] {
+        for role in [Role::Slider, Role::SpinButton] {
+            let rect = round.get_by_role_and_label(role, name).rect();
+            assert!(rect.right() < WINDOW_SIZE.x, "{name} {role:?} runs off the right of Properties: {rect:?}");
+        }
+    }
+
     let star = app_with_brush(BrushSettings { alpha: BrushAlpha::Star, ..BrushSettings::default() });
     assert_eq!(roundness(&star), 0, "other alphas have none");
     assert_eq!(star.query_all_by_role_and_label(Role::Slider, "Hardness").count(), 1, "the rest of the Parameters stay");

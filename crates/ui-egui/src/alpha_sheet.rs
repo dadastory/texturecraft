@@ -12,7 +12,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbSize;
 use craft::ui::patterns::presets::PickerField;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::UnitKind;
+use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::sections::{DropAction, HeaderStrength, Section};
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -74,7 +74,7 @@ fn alpha_slot(app: &mut TextureCraftApp, ui: &mut Ui) {
     let shown = DropAction::<ShelfDrag>::new(move |drag| brush_zone(drag) || image_zone(drag)).show(ui, |ui, _| {
         // PLAN: assumed as.A15 `show(ui, id, Bind<Option<K>>, &tabs, &thumbs, configure)` (assets-w8)
         let output = resource_picker::show(ui, tr("Alpha source").to_owned(), Bind::given(Some(current.clone())), &tabs, &app.thumbs, |picker| {
-            let picker = picker.field(PickerField::Card).detail(detail.clone());
+            let picker = picker.field(PickerField::Card).face_sizing(craft::ui::contract::Sizing::FillWidth).detail(detail.clone());
             if clearable { picker.clear_part(tr("Clear").to_owned()) } else { picker }
         });
         picked = output.picked;
@@ -198,7 +198,10 @@ fn parameters_band(app: &mut TextureCraftApp, ui: &mut Ui) {
 /// One slider field over `value`; the edit it made this pass, none when the value stayed. `decimals` is the field's places and its step
 fn number(ui: &mut Ui, label: &'static str, value: f64, range: RangeInclusive<f64>, unit: Option<UnitKind>, decimals: usize) -> Option<f64> {
     let step = 10f64.powi(-(decimals as i32));
-    let mut field = SliderField::new(tr(label).to_owned(), Bind::given(value), range).step(step).field_decimals(FieldDecimals::Fixed(decimals));
+    let mut field = SliderField::new(tr(label).to_owned(), Bind::given(value), range)
+        .sizing(craft::ui::contract::Sizing::FillWidth)
+        .step(step)
+        .field_decimals(FieldDecimals::Fixed(decimals));
     if let Some(unit) = unit {
         field = field.unit_kind(unit);
     }
@@ -210,7 +213,7 @@ fn parameter_rows(ui: &mut Ui, app: &TextureCraftApp, edits: &mut Map<String, Va
     let brush = &app.session.tool.brush;
     let image = brush.alpha_image.as_ref().and_then(|name| app.session.images.get(name));
     // The shape is drawn in the text ink on a well, so it reads in every theme
-    let ink = ui.visuals().text_color();
+    let ink = craft::ui::style::rgba_color(Env::of(ui).tokens.color.text.normal);
     let tint = [ink.r(), ink.g(), ink.b()];
 
     // Only the procedural Round shape has a roundness
@@ -218,14 +221,13 @@ fn parameter_rows(ui: &mut Ui, app: &TextureCraftApp, edits: &mut Map<String, Va
     let percent = |fraction: f32| f64::from(fraction) * 100.0;
     let params = brush.alpha_params;
     let mut moved = Vec::new();
-    Row::new().show(ui, |ui, _| {
-        // PLAN: assumed `Stack::surface(SurfaceKind)` (ContainerProps::surface) for the well under the picture
+    Row::new().fill_width().show(ui, |ui, _| {
         Stack::new().surface(craft::ui::style::SurfaceKind::Well).show(ui, |ui, _| {
             let picture = app.thumbs.picture(tr("Alpha shape").to_owned(), AppThumbKey::brush(BrushPicture::alpha(brush, image, tint), "alpha-sheet"));
             // As large as v0.7.4's picture beside Hardness, Roundness and Size, not an icon
             picture.checker(false).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
         });
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().fill_width().show(ui, |ui, _| {
             moved.push(("hardness", number(ui, n_("Hardness"), percent(brush.hardness), HARDNESS_PERCENT_RANGE, None, 0)));
             if round {
                 moved.push(("alphaRoundness", number(ui, n_("Roundness"), percent(params.roundness), ROUNDNESS_PERCENT_RANGE, None, 0)));
