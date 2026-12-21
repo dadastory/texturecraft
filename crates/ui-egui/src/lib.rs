@@ -1515,6 +1515,12 @@ impl eframe::App for TextureCraftApp {
 
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some((percent, dark)) = ctx.data_mut(|data| data.remove_temp::<(u16, bool)>(egui::Id::unique("page-appearance"))) {
+            use crate::theme::Brightness;
+            self.ui.prefs.brightness = if dark { Brightness::Dark } else { Brightness::Light };
+            self.ui.prefs.ui_scale = f32::from(percent) / 100.0;
+        }
         // First, before anything uses the GPU: a driver reset saves the project for the host to restart with
         #[cfg(not(target_arch = "wasm32"))]
         if self.gpu_was_reset() {

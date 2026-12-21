@@ -235,3 +235,17 @@ pub fn request(method: &str, params: wasm_bindgen::JsValue) -> Result<wasm_bindg
     ctx.request_repaint();
     js_sys::JSON::parse(&reply["result"].to_string())
 }
+
+/// Hand changes to the native input pass without borrowing an active frame.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = setAppearance)]
+pub fn set_appearance(percent: u16, dark: bool) {
+    if !(100..=125).contains(&percent) {
+        return;
+    }
+    CTX.with_borrow(|slot| {
+        if let Some(ctx) = slot {
+            ctx.data_mut(|data| data.insert_temp(eframe::egui::Id::unique("page-appearance"), (percent, dark)));
+            ctx.request_repaint();
+        }
+    });
+}
