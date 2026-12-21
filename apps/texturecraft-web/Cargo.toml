@@ -17,6 +17,7 @@ path = "src/main.rs"
 texturecraft-engine = { workspace = true }
 texturecraft-ui-egui = { workspace = true }
 log = { workspace = true }
+serde_json = { workspace = true }
 
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback. No `default_fonts`: the UI takes egui's faces
 # from craft-ui's deflated copies (the wasm is under a download budget).

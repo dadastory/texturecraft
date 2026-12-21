@@ -1508,6 +1508,11 @@ impl TextureCraftApp {
 }
 
 impl eframe::App for TextureCraftApp {
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // First, before anything uses the GPU: a driver reset saves the project for the host to restart with

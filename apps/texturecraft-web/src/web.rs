@@ -12,35 +12,61 @@ const LOADING_ID: &str = "texturecraft_loading";
 const STATUS_ID: &str = "texturecraft_status";
 const PROGRESS_ID: &str = "texturecraft_progress";
 
+// This binary also runs as a module inside a longer-lived page.
+thread_local! {
+   static RUNNER: std::cell::RefCell<Option<eframe::WebRunner>> = const { std::cell::RefCell::new(None) };
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn destroy() {
+    if let Some(runner) = RUNNER.with(|slot| slot.take()) {
+        runner.destroy();
+    }
+    CTX.with(|slot| slot.take());
+}
+fn page_host() -> bool {
+    web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(CANVAS_ID)).and_then(|e| e.get_attribute("data-host")).as_deref()
+        == Some("page")
+}
+
 pub fn start() {
-    eframe::WebLogger::init(log::LevelFilter::Info).ok();
+    if page_host() {
+        return;
+    }
     capture_app_shortcuts();
     guard_unsaved_changes();
     wasm_bindgen_futures::spawn_local(async {
-        let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-            log::error!("no document");
-            return;
-        };
-
-        let result = match document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()) {
-            Some(canvas) => run(canvas).await,
-            None => Err(format!("the page has no <canvas id=\"{CANVAS_ID}\">")),
-        };
-        if let Some(el) = document.get_element_by_id(LOADING_ID) {
-            match result {
-                Ok(()) => el.remove(),
-                Err(e) => {
-                    log::error!("TextureCraft failed to start: {e}");
-                    el.set_text_content(Some(&format!(
-                        "TextureCraft failed to start: {e}. It needs a browser with WebGPU (current Chrome, Edge or Safari) or at least WebGL2."
-                    )));
-                }
-            }
-        }
+        let _ = mount().await;
     });
 }
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub async fn mount() -> Result<(), wasm_bindgen::JsValue> {
+    destroy();
 
-async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
+    eframe::WebLogger::init(log::LevelFilter::Info).ok();
+
+    let document = web_sys::window().and_then(|w| w.document()).ok_or("no document")?;
+    let canvas = document.get_element_by_id(CANVAS_ID).and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()).ok_or("missing canvas")?;
+    let runner = eframe::WebRunner::new();
+    RUNNER.with(|slot| slot.replace(Some(runner.clone())));
+    let result = run(canvas, &runner).await.map_err(wasm_bindgen::JsValue::from);
+    if let Some(el) = document.get_element_by_id(LOADING_ID) {
+        match &result {
+            Ok(()) => el.remove(),
+            Err(e) => {
+                log::error!("TextureCraft failed to start: {e:?}");
+                el.set_text_content(Some(&format!(
+                    "TextureCraft failed to start: {e:?}. It needs a browser with WebGPU (current Chrome, Edge or Safari) or at least WebGL2."
+                )));
+            }
+        }
+    }
+    if result.is_err() {
+        destroy();
+    }
+    result
+}
+
+async fn run(canvas: web_sys::HtmlCanvasElement, runner: &eframe::WebRunner) -> Result<(), String> {
     // The WebAssembly has downloaded and compiled when this runs
     step(0.5, "Preparing the app…").await;
 
@@ -61,11 +87,12 @@ async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
         create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
     }
 
-    eframe::WebRunner::new()
+    runner
         .start(
             canvas,
             options,
             Box::new(|cc| {
+                CTX.with(|slot| slot.replace(Some(cc.egui_ctx.clone())));
                 texturecraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                 let mut app = TextureCraftApp::new(cc, session);
                 if let Some(rs) = &cc.wgpu_render_state {
@@ -87,7 +114,14 @@ async fn bundle_asset(name: &str, expected_bytes: usize) -> Result<Vec<u8>, Stri
     use wasm_bindgen_futures::JsFuture;
     let window = web_sys::window().ok_or_else(|| "no browser window".to_owned())?;
     let error = |value: wasm_bindgen::JsValue| format!("loading {name} failed: {value:?}");
-    let response = JsFuture::from(window.fetch_with_str(name)).await.map_err(error)?.dyn_into::<web_sys::Response>().map_err(error)?;
+    let response = JsFuture::from(window.fetch_with_str(&format!(
+        "{}{name}",
+        window.document().and_then(|doc| doc.get_element_by_id(CANVAS_ID)).and_then(|c| c.get_attribute("data-asset-base")).unwrap_or_default()
+    )))
+    .await
+    .map_err(error)?
+    .dyn_into::<web_sys::Response>()
+    .map_err(error)?;
     if !response.ok() {
         return Err(format!("loading {name} returned HTTP {}", response.status()));
     }
@@ -168,5 +202,36 @@ fn guard_unsaved_changes() {
 }
 
 fn query() -> String {
+    if page_host() {
+        return String::new();
+    }
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
+}
+
+thread_local! {
+   static CTX:std::cell::RefCell<Option<eframe::egui::Context>> = const { std::cell::RefCell::new(None) };
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn request(method: &str, params: wasm_bindgen::JsValue) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    let ctx = CTX.with(|slot| slot.borrow().clone()).ok_or("not running")?;
+    let runner = RUNNER.with(|slot| slot.borrow().clone()).ok_or("not running")?;
+    let mut app = runner.app_mut::<TextureCraftApp>().ok_or("no app")?;
+    let (method, input) = match method {
+        "document.inspect" => ("session.inspect", serde_json::json!({})),
+        "engine.commands" => ("command.list", serde_json::json!({})),
+        "engine.execute" => {
+            let id = js_sys::Reflect::get(&params, &"command".into())?.as_string().ok_or("no command")?;
+            if !matches!(id.as_str(), "edit.undo" | "edit.redo") {
+                return Err("unsupported command".into());
+            }
+            ("command.run", serde_json::json!({"id":id,"params":{}}))
+        }
+        _ => return Err("unsupported request".into()),
+    };
+    let reply = texturecraft_ui_egui::control::handle(&mut app, &ctx, method, &input);
+    if reply["ok"] != true {
+        return Err("command rejected".into());
+    }
+    ctx.request_repaint();
+    js_sys::JSON::parse(&reply["result"].to_string())
 }
